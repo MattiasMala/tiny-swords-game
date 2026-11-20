@@ -1,5 +1,5 @@
 /target
-/web/pkg
+/web/pkg*
 __pycache__/
 *.blend1
 /js/

@@ -3,7 +3,7 @@
 // richiesto`), R2-R7 (one authoritative Room, tokens, snapshots) + addenda N1-N4.
 //
 //   ts-server [porta] [--bind|-b INDIRIZZO]        defaults 8000 and 0.0.0.0 (always reachable on the LAN)
-// * `/`        → `web/` (index.html, pkg/*.js, pkg/*.wasm as application/wasm), `Cache-Control: no-cache`, gzip/br
+// * `/`        → `web/` (index.html, pkg-webgpu/* and pkg-webgl2/* (.js, .wasm as application/wasm)), `Cache-Control: no-cache`, gzip/br
 // * `/assets`  → `assets/`;  `/fonts` → `fonts/` (the client embeds Fredoka; served anyway for tools/pages)
 // * `/ws`      → binary WebSocket, postcard `ts_sim::proto` (ClientMsg in, ServerMsg out)
 // * one shared lobby `Room` owned by a dedicated task (room_task.rs) ticking at 20 Hz

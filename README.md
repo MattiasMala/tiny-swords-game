@@ -4,11 +4,15 @@ Strategico in tempo reale in stile Age of Empires, scritto in **Rust** con **Bev
 **WebAssembly** per il browser. Cinque regni tutti contro tutti su un'isola di 288×192 caselle; vince l'ultimo
 castello in piedi.
 
-Il mondo è in stile HD-2D (come Octopath Traveler II): il terreno è fatto di blocchi (altopiani a terrazze con
-pareti di roccia, scale, coste), mentre alberi, unità, edifici e oggetti sono gli sprite PNG di "Tiny Swords"
-in piedi nel mondo 3D, illuminati dal ciclo giorno/notte e con ombre vere.
+Il mondo è in stile HD-2D, con luci, ombre e post-produzione come in Octopath Traveler II: il terreno è fatto di
+blocchi (altopiani a terrazze con pareti di roccia, scale, coste); edifici, oggetti di scena, rocce, giacimenti e
+ceppi sono **modelli 3D** (`assets/Models/`, ricostruiti in Blender dagli sprite); unità, animali, vegetazione e
+tutti gli effetti (fiamme e scintille comprese) restano gli sprite 2D di "Tiny Swords", in piedi nel mondo 3D.
+Sole e luna seguono il ciclo giorno/notte con ombre lunghe, i fuochi e le finestre accendono pozze di luce, e la
+profondità di campo tilt-shift dà l'effetto diorama.
 
-Usa i 410 PNG di "Tiny Swords (Free Pack)" più 178 sprite aggiuntivi nello stesso stile (`assets/Extra/`).
+Usa i 410 PNG di "Tiny Swords (Free Pack)", 178 sprite aggiuntivi nello stesso stile (`assets/Extra/`) e i
+modelli 3D di `assets/Models/` (i `.glb`; vedi `assets/Models/README.md`).
 
 ## Avvio rapido
 
@@ -24,9 +28,16 @@ della rete.
 Opzioni del server: `ts-server [porta] [--bind INDIRIZZO] [--root CARTELLA]` (predefiniti: `8000`, `0.0.0.0`,
 la cartella del progetto).
 
-`build-web` compila il client (`crates/client`) in `web/pkg/`: cargo (profilo `wasm-release`), poi
-`wasm-bindgen` e `wasm-opt`, che scarica da solo se mancano. Con `NOOPT=1` salta `wasm-opt`: più veloce, file
-più grande.
+`build-web` compila il client (`crates/client`) due volte: `web/pkg-webgpu/` (WebGPU) e `web/pkg-webgl2/`
+(WebGL2); la pagina usa WebGPU se il browser lo offre, altrimenti WebGL2 (`?gl=1` forza WebGL2, `?gpu=1` WebGPU).
+Le due versioni hanno lo stesso aspetto; su WebGL2 alcune cose sono più semplici (una cascata d'ombra, 24 luci,
+nessuna luce puntiforme con ombra). Se la versione WebGPU non parte, la pagina passa da sola a WebGL2. Altre
+opzioni dell'indirizzo: `?nodof` (senza profondità di campo), `?nopost` (senza post-produzione).
+La prima partita giocata in un browser può restare ferma qualche secondo (su WebGL2 anche una trentina) mentre
+il browser compila gli shader; il browser li conserva, e dalla partita successiva l'avvio è immediato.
+Per ogni build: cargo (profilo `wasm-release`), poi `wasm-bindgen` e `wasm-opt`, che scarica da solo se mancano.
+Con `-Target webgl2` / `--target webgl2` (o `webgpu`) ne compila una sola; con `-NoOpt` / `NOOPT=1` salta
+`wasm-opt`: più veloce, file più grandi.
 
 ### Multigiocatore
 
@@ -58,6 +69,10 @@ simulazione del server, e funziona anche senza rete (basta servire i file). F4 a
 
 `--cam X,Y` centra la casella (X, Y), `--zoom` avvicina (1 = normale), `--time` è l'ora del giorno 0..1,
 `--screenshot` salva un'immagine dopo `--frames` fotogrammi ed esce. Con la variabile `TS_NOFOG=1` non c'è nebbia.
+Per il rendering: `--tier full|webgpu|compat` (aspetto delle build per browser), `--size 1920x1080`,
+`--dof off`, `--post off`, `--noui`, `--stats` (chiamate di disegno, triangoli, tempi), `--gallery` (tutti i
+modelli in fila: `TS_NOFOG=1 ... --gallery --cam 138,178`). Metriche di uno screenshot:
+`cargo run -p ts-client --example shot_stats -- shot.png`.
 
     cargo run -p ts-sim --release --example mapgen_png -- --seed 7 --out mappa.png --scale 3   # mappa vista dall'alto
     cargo run -p ts-sim --release --example mapgen_png -- --check 1000                         # controlla 1000 mappe
@@ -86,6 +101,9 @@ e abbatti i castelli degli altri: se cade il tuo, hai perso.
 | M · F1 · F2 | audio · aiuto · luci (complete, leggere, spente; se il gioco rallenta si alleggeriscono da sole) |
 | F4 | modalità test (solo da soli): +1000 risorse, ferma il tempo, togli la nebbia |
 
+I comandi non sono cambiati con i modelli 3D: si clicca un edificio o una roccia come prima, e un'unità davanti a
+un edificio ha la precedenza.
+
 Le regole del gioco (risorse, posti, ere, edifici, unità, punti da conquistare, ricerche, IA) sono le stesse
 della versione JavaScript precedente e sono descritte per intero in `docs/spec/`.
 
@@ -112,10 +130,10 @@ partenze eque, tutto ciò che serve raggiungibile, oro sugli altopiani centrali.
 |---|---|
 | `crates/sim` | simulazione deterministica a 20 tick al secondo, generazione della mappa, percorsi, IA, nebbia di guerra, stanza di gioco (lobby, sessioni, presa in carico dell'IA), protocollo di rete. Nessuna dipendenza da Bevy |
 | `crates/server` | server HTTP + WebSocket (axum/tokio): file statici e partite in rete |
-| `crates/client` | client Bevy: terreno a blocchi, acqua, sprite, luci, interfaccia, comandi, audio sintetizzato |
-| `web/` | pagina che carica il client (`web/pkg/` è generata da `build-web`) |
-| `docs/` | architettura (`ARCHITECTURE.md`), mappa (`MAPGEN.md`), specifiche complete del gioco (`spec/`) |
-| `assets/`, `fonts/` | sprite del pacchetto e aggiuntivi, font Fredoka (licenza OFL in `fonts/OFL.txt`) |
+| `crates/client` | client Bevy: terreno a blocchi, acqua, modelli 3D, sprite, luci e post-produzione HD-2D, interfaccia, comandi, audio sintetizzato |
+| `web/` | pagina che carica il client (`web/pkg-webgpu/` e `web/pkg-webgl2/` sono generate da `build-web`) |
+| `docs/` | architettura (`ARCHITECTURE.md`), mappa (`MAPGEN.md`), piano del rendering HD-2D (`hd2d/`), specifiche complete del gioco (`spec/`) |
+| `assets/`, `fonts/` | sprite del pacchetto e aggiuntivi, modelli 3D (`assets/Models/`), font Fredoka (licenza OFL in `fonts/OFL.txt`) |
 
 ## Sprite aggiuntivi
 

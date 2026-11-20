@@ -133,6 +133,7 @@ pub fn control_frame(
     mut kev: MessageReader<KeyboardInput>,
     mut wheel: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    dev: Res<crate::dev::DevArgs>,
 ) {
     let dt = ctx.time.delta_secs().min(0.05);
     let window = windows.single().ok();
@@ -350,9 +351,11 @@ pub fn control_frame(
     } else {
         (0.0, 0.0)
     };
+    // edge pan; never in dev screenshot runs, where a mouse parked at the screen edge would drift the `--cam` view
     if let (Some(m), Some(w)) = (cursor, window)
         && fi.drag.is_none()
         && focused
+        && dev.screenshot.is_none()
     {
         if m.x < EDGE {
             mx = -1.0;
@@ -623,7 +626,7 @@ pub fn sync_ghost(ctx: Ctx, mut ghost: ResMut<Ghost>) {
 /// Native input testing (`--place KIND`, `--select pawns|army|castle`): applied once per match after a few
 /// snapshots so screenshots can show the ghost, range rings and selection.
 pub fn dev_inputs(mut ctx: Ctx, dev: Res<crate::dev::DevArgs>, mut done: Local<Option<u32>>) {
-    if (dev.place.is_none() && dev.select.is_none())
+    if (dev.place.is_none() && dev.select.is_none() && dev.screenshot.is_none())
         || *done == Some(ctx.mirror.generation)
         || ctx.mirror.snapshots < 10
     {
@@ -631,6 +634,10 @@ pub fn dev_inputs(mut ctx: Ctx, dev: Res<crate::dev::DevArgs>, mut done: Local<O
     }
     *done = Some(ctx.mirror.generation);
     let me = ctx.mirror.you;
+    // dev runs: where the own castle is (the `--cam` spots of the screenshot sets are tile coordinates)
+    if let Some(c) = ctx.own_castle() {
+        info!("dev: own castle at tile ({}, {}), seed {}", c.cx, c.cy, ctx.mirror.seed);
+    }
     match dev.select.as_deref() {
         Some("castle") => ctx.home(),
         Some("army") => ctx.select_army(),
@@ -655,4 +662,67 @@ pub fn dev_inputs(mut ctx: Ctx, dev: Res<crate::dev::DevArgs>, mut done: Local<O
     {
         ctx.start_placing(kind, true);
     }
+    // `TS_DEV_BUILD=1` (native dev only): order three Houses and an L-shaped palisade next to the own castle, so
+    // screenshots show real construction sites (3D model states, palisade shapes, picking of yawed models)
+    if std::env::var("TS_DEV_BUILD").is_ok_and(|v| v.trim() == "1") {
+        dev_build(&mut ctx);
+    }
+}
+
+/// See `TS_DEV_BUILD` in [`dev_inputs`].
+fn dev_build(ctx: &mut Ctx) {
+    use ts_sim::defs::BuildingKind as K;
+    let Some(c) = ctx.own_castle().map(|b| IVec2::new(b.cx, b.cy)) else {
+        return;
+    };
+    let mut taken: Vec<IRect> = Vec::new();
+    let mut place = |ctx: &mut Ctx, kind: K, cells: &mut dyn Iterator<Item = IVec2>| -> Option<IVec2> {
+        let d = kind.def();
+        for p in cells {
+            let m = if kind == K::Wall { 0 } else { 1 };
+            let r = IRect::new(p.x - m, p.y - m, p.x + d.w + m, p.y + d.h + m);
+            if taken.iter().any(|t| !t.intersect(r).is_empty()) || ctx.place_why(p.x, p.y).is_some() {
+                continue;
+            }
+            let builders = ctx.builders(kind, p.x, p.y);
+            ctx.net.command(ts_sim::cmd::Command::Place {
+                kind,
+                cx: p.x,
+                cy: p.y,
+                builders,
+            });
+            taken.push(IRect::new(p.x, p.y, p.x + d.w, p.y + d.h));
+            return Some(p);
+        }
+        None
+    };
+    // spiral of candidate cells around the castle
+    let ring = |c: IVec2| {
+        (2..12).flat_map(move |r: i32| {
+            (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| IVec2::new(c.x + dx, c.y + dy)))
+                .filter(move |p| (p.x - c.x).abs() == r || (p.y - c.y).abs() == r)
+        })
+    };
+    let mut houses = 0;
+    for _ in 0..3 {
+        if place(ctx, K::House, &mut ring(c)).is_some() {
+            houses += 1;
+        }
+    }
+    // palisade: 4 cells east, then 3 cells south (front, corner, vertical shapes)
+    let mut walls = 0;
+    if let Some(start) = ring(c + IVec2::new(0, 6)).find(|p| {
+        (0..4).all(|i| ctx.place_why(p.x + i, p.y).is_none())
+            && (1..4).all(|j| ctx.place_why(p.x + 3, p.y + j).is_none())
+    }) {
+        let cells = (0..4)
+            .map(|i| start + IVec2::new(i, 0))
+            .chain((1..4).map(|j| start + IVec2::new(3, j)));
+        for p in cells {
+            if place(ctx, K::Wall, &mut std::iter::once(p)).is_some() {
+                walls += 1;
+            }
+        }
+    }
+    info!("dev: TS_DEV_BUILD ordered {houses} houses and {walls} palisade cells near ({}, {})", c.x, c.y);
 }

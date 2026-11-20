@@ -44,14 +44,49 @@ sono in `docs/spec/*.md`; le note sulle API di Bevy 0.20 in `docs/bevy-0.20-note
 
 ## Rendering HD-2D
 
+Obiettivo: luci, ombre e post-produzione come in Octopath Traveler II. Il piano completo (con i criteri di
+accettazione) è `docs/hd2d/PLAN.md`; il codice è in `crates/client/src/render/`.
+
+- **Due build per il browser** (`build-web`): `web/pkg-webgpu/` e `web/pkg-webgl2/`. `web/index.html` sceglie
+  WebGPU se il browser offre un adattatore hardware entro 5 s, altrimenti WebGL2; se la build WebGPU fallisce prima
+  del primo fotogramma la pagina si ricarica una volta con `?gl=1`. Nel codice le differenze passano da un solo
+  posto, `render/tier.rs`: livello **Full** (nativo e WebGPU) e **Compat** (WebGL2), con le capacità
+  (`RenderCaps`: cascate d'ombra, luci, campioni del DoF, effetti con prepass). Il client nativo può simulare gli
+  altri livelli con `--tier webgpu|compat`.
 - **Terreno a blocchi** (stile Minecraft): colonne di blocchi per casella, mesh a chunk 32×32 con sole facce
-  visibili e occlusione ambientale per vertice; texture prese dal tileset di Tiny Swords (erba, roccia della
-  scogliera, sabbia, terra battuta per i sentieri). Acqua come piano con schiuma animata lungo la riva.
-- **Sprite 2D in piedi nel mondo 3D** (come Octopath Traveler II): alberi, unità, edifici, decorazioni sono
-  quad verticali rivolti alla telecamera, con alpha mask, illuminati dalla scena e che proiettano ombre reali.
-  Disegnati a lotti: una mesh dinamica per texture, ricostruita solo per ciò che è inquadrato.
-- Telecamera prospettica con campo visivo stretto e inclinazione fissa (effetto diorama), luce direzionale col
-  ciclo giorno/notte, nebbia di distanza, bloom, vignettatura, luci puntiformi di notte.
+  visibili e occlusione ambientale per vertice; texture prese dal tileset di Tiny Swords. Il mare è una mesh a
+  blocchi 8×8 che salta quelli tutti di terra, con riflessi che fanno bloom, schiuma lungo la riva e anelli
+  attorno agli scogli.
+- **Modelli 3D** (`models*.rs`, `shaders/prop.wesl`) per edifici, oggetti di scena non vegetali, rocce, giacimenti,
+  ceppi e risorse a terra: i `.glb` di `assets/Models/` (sola lettura) letti da un lettore GLB nostro, senza
+  `bevy_gltf`. Al caricamento ogni modello diventa una sola mesh, le texture finiscono in un `texture_2d_array` per
+  set di colori; si scaricano solo i modelli blu/neutri e gli altri quattro colori di squadra si ricolorano sulla
+  CPU con `_lib/palettes.json`. Un materiale per set di colori, lo stato di ogni istanza (cantiere che sale,
+  trasparenza a retino, sagoma di piazzamento verde/rossa, evidenziazione) sta nel `MeshTag`: Bevy le disegna in
+  istanze. Se un modello non arriva o è rotto si torna al suo sprite, senza errori.
+- **Restano 2D** (scelta dell'utente): unità, animali, tutta la vegetazione (gli alberi come sprite in piedi, erba
+  e felci come quad incrociati, pozzanghere, ciottoli e fiori bassi come decalcomanie a terra) e **tutti gli
+  effetti**, comprese fiamme e scintille sui modelli: i modelli hanno punti `FX_*` dove il gioco disegna un
+  flipbook 2D. Gli sprite usano un materiale con ombre proprie (quad d'ombra rivolti verso il sole), una luce
+  minima per restare leggibili e un pavimento di luce emissiva.
+- **Luce** (`light.rs`, `light_keys.rs`, `hd2d.rs`): un sole (la luna di notte) sempre nella metà nord del cielo,
+  così le ombre lunghe cadono in diagonale verso la telecamera; colore e altezza seguono nove chiavi del giorno
+  (dall'alba alla notte, passando per l'ora d'oro e il tramonto). Al posto dell'ambiente di Bevy ogni
+  materiale aggiunge un riempimento emisferico che dipende dal luogo (ombre oliva/marroni fra alberi e pareti,
+  fredde in campo aperto e di notte), una luce frontale debole sui modelli e l'occlusione da contatto dei modelli
+  (una mappa a terra). Fino a 48 luci puntiformi (24 su WebGL2) per fuochi, finestre, esplosioni, cure; su Full le
+  due più vicine proiettano ombre.
+- **Ombre**: 2 cascate (4096 nativo, 2048 WebGPU) con filtro gaussiano, 1 cascata su WebGL2. Su nativo anche SSAO
+  e ombre di contatto (servono il prepass di profondità).
+- **Post-produzione** (`post*.rs`, ordine fisso): profondità di campo tilt-shift nostra (fascia centrale nitida,
+  sfocatura forte in basso e più leggera in alto, dischi di bokeh; su WebGL2 profondità analitica del terreno) →
+  bloom → grading nostro (split toning per chiave, vignettatura, aberrazione cromatica ai bordi, raggi di sole in
+  spazio schermo) → tonemapping ACES → FXAA. Barre, etichette e cornici di selezione sono disegnate da una seconda
+  telecamera dopo la post-produzione, quindi restano nitide e nei loro colori.
+- **Qualità**: il controllo del tempo per fotogramma abbassa il livello (2 tutto; 1 DoF a 12 campioni, niente
+  ombre delle luci puntiformi, SSAO, aberrazione e pulviscolo; 0 senza luci né ombre, come prima).
+- Strumenti: `--stats` stampa chiamate di disegno, triangoli e tempi; `cargo run -p ts-client --example
+  shot_stats -- A.png [B.png]` misura luminosità, vignettatura e nitidezza di uno screenshot.
 
 ## Generazione della mappa
 

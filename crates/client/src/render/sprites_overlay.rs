@@ -7,6 +7,8 @@
 // The 2D overlays are laid out in world px around an entity foot; here the same 2D rectangles are mapped onto the
 // billboard plane of that foot (so they project exactly like the 2D game) and pulled towards the camera so they stay
 // on top (unlit, not fogged). Text (castle names, `×n`) uses pooled UI labels positioned by projection.
+// HD-2D: bars, brackets and ribbons are `Flavor::OverlayTop` (overlay camera: no DoF / grade / tonemap); ground
+// overlays (selection ellipses, footprint fills) stay `Overlay`. Heights come from the model's `top_px` when a kind is 3D.
 
 use crate::assets::{GameAssets, SheetId, SpriteAtlas};
 use crate::control::Selection;
@@ -15,7 +17,8 @@ use crate::render::sprites::{
     Basis, DrawStage, Flavor, Ghost, Layer, Painter, SpriteBatches, SpriteOpts, drawable,
     foot_world,
 };
-use crate::render::sprites_world::{NONE, Scenery, Sheets, building_foot};
+use crate::render::models::{ModelKind, ModelLibrary};
+use crate::render::sprites_world::{NONE, Scenery, Sheets, building_foot, building_model};
 use bevy::prelude::*;
 use ts_sim::TILE;
 use ts_sim::cmd::EntityRef;
@@ -211,6 +214,7 @@ fn draw_overlays(
     time: Res<Time<Real>>,
     mut batches: ResMut<SpriteBatches>,
     mut labels: ResMut<LabelRequests>,
+    models: Res<ModelLibrary>,
 ) {
     let Some(map) = drawable(&mirror, &atlas, &basis) else {
         return;
@@ -303,7 +307,7 @@ fn draw_overlays(
         let selected = sel_building == Some(*id);
         let own = Some(b.faction) == mirror.you;
         let wide = d.w > 1;
-        let top = fp.y - d.ay as f32;
+        let top = fp.y - building_top_px(&models, b.kind, b.variant);
         let foot = foot_world(map, fp.x, fp.y);
         let mut ov = Ov {
             p: &mut p,
@@ -417,7 +421,8 @@ fn draw_overlays(
             continue;
         }
         let def = kind.def();
-        let top = pos.y - def.ay as f32;
+        // the model's projected height replaces the sprite anchor (§4.7)
+        let top = pos.y - models.top_px(ModelKind::Point(kind), 0).unwrap_or(def.ay as f32);
         let foot = foot_world(map, pos.x, pos.y);
         let mut ov = Ov {
             p: &mut p,
@@ -487,7 +492,12 @@ fn draw_overlays(
     if let Some(kind) = ghost.kind {
         let me = mirror.you.unwrap_or(0);
         let color = color_of(me);
-        let sh = sheets.building(color, kind, ghost.variant);
+        // a 3D ghost model (MODELS) replaces the translucent sprite; the footprint fill stays
+        let sh = if models.covers(building_model(kind)) {
+            NONE
+        } else {
+            sheets.building(color, kind, ghost.variant)
+        };
         let d = kind.def();
         let mut cells = vec![(ghost.cell, ghost.valid)];
         cells.extend(ghost.chain.iter().copied());
@@ -668,4 +678,14 @@ fn hide_labels(mut q: Query<&mut Visibility, With<WorldLabel>>) {
     for mut v in &mut q {
         *v = Visibility::Hidden;
     }
+}
+
+/// Screen height (sprite px) of a building's top above its foot: the model's projected height when it is drawn as a
+/// model (HD-2D §4.7), else the sprite anchor `ay`.
+pub fn building_top_px(models: &ModelLibrary, kind: BuildingKind, variant: u8) -> f32 {
+    let m = building_model(kind);
+    models
+        .top_px(m, crate::render::sprites_world::building_variant(kind, variant))
+        .or_else(|| models.top_px(m, 0))
+        .unwrap_or(kind.def().ay as f32)
 }

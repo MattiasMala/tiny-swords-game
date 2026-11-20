@@ -1,42 +1,61 @@
-// OWNER: C2 (sprites) — spec 07-light-sfx.md §2 (day/night cycle `DAY_LENGTH`, `DAY_KEYS`, ambient, shade, sun path),
-// §2.4 (3D mapping), §4 (point lights + flicker), §5 (night halos), §6 (bloom, vignette), §7 (F2 quality levels,
-// auto-degrade + toasts), addenda L2 (smooth sun direction), docs/bevy-0.20-notes.md §8/§9 (WebGL2: 1 directional
-// light, 1 cascade, ≤ 204 clustered lights).
+// OWNER: HD-2D module LIGHT (was C2) — light rig of the HD-2D look: docs/hd2d/PLAN.md §3.1, §3.3, §3.5, §3.8
+// (spec 07-light-sfx.md §4 flicker, §7 quality levels still apply).
 //
-// * `LightState` = the JS `Light` record: phase, ambient (0..1 rgb), night, shade, smoothed sun direction, quality
-//   level (2 complete / 1 light / 0 off, mirrored from C4's `GraphicsQuality`: F2 + auto-degrade live there).
-//   `--time T` overrides the day phase.
-// * One shadow-casting `DirectionalLight` (sun / moon). Its colour follows the ambient keyframes; its strength vs the
-//   `GlobalAmbientLight` follows `shade` so that shadowed ground keeps `1 - shade·k` of the lit brightness.
-// * Point lights: every draw system pushes `LightSrc` candidates (buildings, burning buildings, owned capture points,
-//   campfires, shrines, gold veins); the `MAX_POINT_LIGHTS` nearest the view centre become pooled `PointLight`s with
-//   the JS flicker, intensity ∝ `power_eff·(0.25 + 0.75·night)`; at night additive glow halos (`r·0.62`, alpha
-//   `0.3·night·power_eff`) are drawn as sprites.
-// * Camera post (level 2): `Hdr` + `Bloom` + `Vignette` (`0.75 + 0.2·night`) + `DioramaPost` (tilt-shift bands and
-//   sun shafts, `shaders/light_post.wesl`, after tonemapping); tonemapping always.
+// * `LightState`: phase, night, quality level (2 complete / 1 light / 0 off, mirrored from CONTROL's
+//   `GraphicsQuality`), and the interpolated time-of-day `Look` (`light_keys`). `--time T` overrides the phase.
+// * One shadow-casting `DirectionalLight` = sun by day, moon by night (`light_keys::look`: the sun stays in the north
+//   half of the sky and swings east → west, low and long-shadowed; it fades out at dusk, the moon rises; the light
+//   only changes direction while it is dark). Illuminance from the key's light multiplier (`SUN_UNIT` per 1.0).
+//   Cascades / map size / biases per `RenderCaps` (Full: 2 cascades, 4096 native / 2048 WebGPU, Gaussian filtering
+//   on the camera; Compat: 1 cascade, 2048, Hardware2x2), sun map 1024 at quality 1, no shadows at quality 0.
+//   Contact shadows on the sun with the prepass effects (native Full, quality 2).
+// * Hd2dLight (`Hd2dSystems::Fill`): the HD-2D uniform (fills by zone, front fill, sprite floor, night), sun
+//   direction / colour, haze, `lit`. L7 switch `HD2D_FILL_ACTIVE` (on): fill scale `misc.x` = 1 and Bevy's
+//   `GlobalAmbientLight` = `NONE`; every world material (terrain, water, foam, sprites, models) adds the fill itself.
+//   With the switch off (debug only) the ambient is the open-zone sky fill and `misc.x` = 0.
+// * Point lights: every draw system pushes `LightSrc` candidates; the `RenderCaps::point_lights` (12 at quality 1)
+//   nearest / strongest become pooled `PointLight`s above the source (`LIGHT_LIFT`·r/200, 0.6–2 units: a 2–4 tile
+//   pool, no camera push), in the candidate's colour, intensity ∝ `power_eff · r² · (0.04 + 0.96 · night)` (coloured
+//   VFX lights keep ≥ 50 % by day). Full tier, quality 2: the `point_shadows` (2) shadow candidates nearest the screen
+//   centre that are not dimmed by daylight get cube shadows (512²), held ≥ 0.5 s before being swapped.
+// * Night halos (`draw_halos`, glow sprites): a JS-era stand-in for bloom, drawn only when bloom is off (quality 0
+//   or `--post off`).
+// * Camera post (tonemapping, bloom, DoF, grade, overlay camera, SSAO, volumetrics) lives in `post.rs`.
 
-use crate::AppState;
 use crate::assets::SpriteAtlas;
+use crate::control::GraphicsQuality;
 use crate::dev::DevArgs;
 use crate::mirror::Mirror;
 use crate::render::anim::WorldClock;
-use crate::render::camera::RtsCamera;
+use crate::render::camera::CameraRig;
+use crate::render::consts::{GROUND_Y, PX};
+use crate::render::hd2d::{Hd2dLight, Hd2dLightUniform, Hd2dSystems};
+use crate::render::light_keys::{self, Look};
 use crate::render::sprites::{Basis, Flavor, Layer, Painter, SpriteBatches, SpriteSystems};
 use crate::render::sprites_world::{NONE, Sheets};
-use crate::control::GraphicsQuality;
-use bevy::asset::embedded_asset;
-use bevy::camera::Hdr;
-use bevy::core_pipeline::fullscreen_material::{FullscreenMaterial, FullscreenMaterialPlugin};
-use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::light::CascadeShadowConfigBuilder;
-use bevy::post_process::bloom::Bloom;
-use bevy::post_process::effect_stack::Vignette;
+use crate::render::tier::RenderCaps;
+use bevy::light::{
+    CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap, PointLightShadowMap,
+};
 use bevy::prelude::*;
-use bevy::render::{RenderApp, extract_component::ExtractComponent, render_resource::ShaderType};
-use bevy::ecs::schedule::ScheduleConfigs;
-use bevy::ecs::system::BoxedSystem;
-use bevy::shader::ShaderRef;
 use ts_sim::defs::DAY_KEYS;
+
+/// L7 integration switch (PLAN §6.4): `true` once terrain, water, sprites and models add the HD-2D fill themselves.
+/// Flips `Hd2dLightUniform.misc.x` 0 → 1 and `GlobalAmbientLight` → `NONE` in the same change.
+pub const HD2D_FILL_ACTIVE: bool = true;
+
+/// The L7 switch, or (native dev only) a preview of it with `TS_HD2D_FILL=1`.
+pub fn hd2d_fill_active() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        HD2D_FILL_ACTIVE || *PREVIEW.get_or_init(|| std::env::var("TS_HD2D_FILL").is_ok_and(|v| v == "1"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        HD2D_FILL_ACTIVE
+    }
+}
 
 /// Day phase 0..1 used by the lighting (kept for other modules).
 #[derive(Resource, Debug, Clone, Copy, Default)]
@@ -48,8 +67,25 @@ pub struct Sun;
 #[derive(Component)]
 struct PooledLight(usize);
 
-/// Point lights kept at most (WebGL2 clustered forward: cheap enough, but every light costs per fragment).
-pub const MAX_POINT_LIGHTS: usize = 24;
+/// Upper bound of pooled point lights (Full tier); the running count is `RenderCaps::point_lights`.
+pub const MAX_POINT_LIGHTS: usize = 48;
+/// Pooled lights at quality level 1 (PLAN §5).
+const POINT_LIGHTS_LIGHT_QUALITY: usize = 12;
+/// Cube shadow map size of the shadowed point lights.
+const POINT_SHADOW_MAP: usize = 512;
+/// Minimum time a shadowed point light keeps its slot (s).
+const SHADOW_SLOT_HOLD: f64 = 0.5;
+/// Minimum day/night strength factor of a light that may take a shadow slot (warm pools: from night ≈ 0.27 on).
+const SHADOW_MIN_DAY_K: f32 = 0.3;
+/// Height of a pooled point light above its source (world units) for a 200 px light. It scales with the light's
+/// radius (clamped to `LIGHT_LIFT_RANGE`), so every pool has the same shape: a soft 2–4 tile disc (L5) instead of an
+/// inverse-square hot spot half a tile wide.
+const LIGHT_LIFT: f32 = 1.25;
+const LIGHT_LIFT_RANGE: (f32, f32) = (0.6, 2.0);
+/// Lumens of a 200 px, power-1 pool at night: ≈ 2.3× albedo right under it, ≈ 0.3× at 2 tiles.
+const POOL_LUMENS: f32 = 140_000.0;
+/// Bevy range (falloff window) of a pooled light, in tiles per tile of its sim radius.
+const POOL_RANGE: f32 = 1.6;
 
 /// A light source candidate pushed by the draw systems this frame.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +97,35 @@ pub struct LightSrc {
     pub power: f32,
     pub seed: f32,
     pub flick: f32,
+    /// linear colour (HD-2D §3.8; default warm `WARM_LIGHT`)
+    pub color: Vec3,
+    /// candidate for a shadowed point light (Full tier: burning buildings, explosions, campfires at night)
+    pub shadow: bool,
+}
+
+/// Default lamp / fire colour (linear).
+pub const WARM_LIGHT: Vec3 = Vec3::new(1.0, 0.72, 0.42);
+
+impl LightSrc {
+    /// A warm, unshadowed light (the classic lamp / fire pool).
+    #[inline]
+    pub fn warm(pos: Vec3, r: f32, power: f32, seed: f32, flick: f32) -> Self {
+        LightSrc {
+            pos,
+            r,
+            power,
+            seed,
+            flick,
+            color: WARM_LIGHT,
+            shadow: false,
+        }
+    }
+}
+
+impl Default for LightSrc {
+    fn default() -> Self {
+        LightSrc::warm(Vec3::ZERO, 0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 #[derive(Resource, Default)]
@@ -75,38 +140,31 @@ impl LightCandidates {
     }
 }
 
-/// The JS `Light` state.
+/// Lighting state of the frame.
 #[derive(Resource, Debug, Clone)]
 pub struct LightState {
     pub phase: f32,
-    /// ambient colour 0..1 (DAY_KEYS interpolation / 255)
-    pub ambient: [f32; 3],
+    /// 0 day .. 1 night
     pub night: f32,
-    pub shade: f32,
-    /// 2D shadow shear (`lx`, `ly`) of the smoothed sun
-    pub lx: f32,
-    pub ly: f32,
     /// 2 complete, 1 light, 0 off
     pub level: u8,
-    applied_level: Option<u8>,
+    /// the time-of-day look of `phase` (noon look at level 0)
+    pub look: Look,
 }
 
 impl Default for LightState {
     fn default() -> Self {
         LightState {
             phase: 0.0,
-            ambient: [1.0; 3],
             night: 0.0,
-            shade: 0.3,
-            lx: 0.0,
-            ly: 0.4,
             level: 2,
-            applied_level: None,
+            look: light_keys::look(0.28),
         }
     }
 }
 
-/// `Light.tick()` values for a phase: (ambient 0..255 rounded, shade, night, lx, ly) — exact JS formulas.
+/// Legacy 2D `Light.tick()` values for a phase: (ambient 0..255 rounded, shade, night, lx, ly) — exact JS formulas.
+/// No longer drives the 3D lighting (see `light_keys`); kept for the haze fallback in `sky.rs`.
 pub fn day_values(phase: f32) -> ([f32; 3], f32, f32, f32, f32) {
     let mut i = 1;
     while i < DAY_KEYS.len() - 1 && DAY_KEYS[i].0 < phase {
@@ -132,22 +190,6 @@ pub fn day_values(phase: f32) -> ([f32; 3], f32, f32, f32, f32) {
     (amb, shade, night, lx, ly)
 }
 
-/// Continuous sun shear (addenda L2): the sun path by day, blended into the fixed moon direction as night falls.
-pub fn smooth_sun(phase: f32, night: f32) -> (f32, f32) {
-    // evening (phase ≥ 0.7) keeps the setting sun, dawn (phase ≥ 0.95) brings back the rising one
-    let sun = if phase >= 0.85 {
-        -1.0
-    } else {
-        ((phase / 0.7).clamp(0.0, 1.0) - 0.5) * 2.0
-    };
-    let (sx, sy) = (sun * 1.15, 0.26 + 0.2 * sun * sun);
-    let m = {
-        let t = ((night - 0.55) / 0.4).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    (sx + (-0.55 - sx) * m, sy + (0.34 - sy) * m)
-}
-
 /// JS flicker: `power * (1 - flick + flick*(0.5 + 0.5*sin(t*9+seed)*sin(t*5.3+seed*1.7)))`.
 #[inline]
 pub fn power_eff(power: f32, flick: f32, seed: f32, t: f32) -> f32 {
@@ -159,21 +201,36 @@ pub struct LightPlugin;
 
 impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "shaders/light_post.wesl");
-        app.add_plugins(FullscreenMaterialPlugin::<DioramaPost>::default())
-            .init_resource::<DayTime>()
+        let caps = app
+            .world()
+            .get_resource::<RenderCaps>()
+            .copied()
+            .unwrap_or_default();
+        app.init_resource::<DayTime>()
             .init_resource::<LightState>()
             .init_resource::<LightCandidates>()
-            .insert_resource(GlobalAmbientLight {
-                color: Color::WHITE,
-                brightness: 600.0,
-                ..default()
+            .insert_resource(DirectionalLightShadowMap {
+                size: caps.sun_map as usize,
             })
-            .add_systems(Startup, spawn_sun)
+            .insert_resource(PointLightShadowMap {
+                size: POINT_SHADOW_MAP,
+            })
+            .insert_resource(if HD2D_FILL_ACTIVE {
+                GlobalAmbientLight::NONE
+            } else {
+                GlobalAmbientLight {
+                    color: Color::WHITE,
+                    brightness: 600.0,
+                    ..default()
+                }
+            })
+            .add_systems(Startup, spawn_lights)
             .add_systems(
                 Update,
                 (
-                    (sync_level, update_day, camera_post, update_diorama, shadow_range).chain(),
+                    (sync_level, update_day, shadow_setup)
+                        .chain()
+                        .in_set(Hd2dSystems::Fill),
                     clear_candidates.in_set(SpriteSystems::Prepare),
                     (draw_halos, place_point_lights)
                         .chain()
@@ -183,34 +240,28 @@ impl Plugin for LightPlugin {
     }
 }
 
-fn spawn_sun(mut commands: Commands) {
+fn spawn_lights(mut commands: Commands, caps: Res<RenderCaps>) {
+    let (depth_bias, normal_bias) = sun_biases(&caps);
     commands.spawn((
         Sun,
         DirectionalLight {
             illuminance: 3_000.0,
             shadow_maps_enabled: true,
             color: Color::srgb(1.0, 0.98, 0.94),
-            shadow_depth_bias: 0.03,
-            shadow_normal_bias: 1.2,
+            shadow_depth_bias: depth_bias,
+            shadow_normal_bias: normal_bias,
             ..default()
         },
-        Transform::from_xyz(-0.5, 1.0, 0.6).looking_at(Vec3::ZERO, Vec3::Y),
-        // layer 1 = shadow-only casters (cloud shadows, fx.rs)
+        Transform::from_xyz(-0.5, 1.0, -0.6).looking_at(Vec3::ZERO, Vec3::Y),
+        // layer 1 = shadow-only casters (cloud shadows, sprite shadow proxies); never layer 2 (overlay camera)
         bevy::camera::visibility::RenderLayers::from_layers(&[0, crate::render::fx::SHADOW_ONLY_LAYER]),
-        CascadeShadowConfigBuilder {
-            num_cascades: 1,
-            minimum_distance: 1.0,
-            maximum_distance: 60.0,
-            first_cascade_far_bound: 60.0,
-            overlap_proportion: 0.2,
-        }
-        .build(),
+        cascade_config(&caps, crate::render::camera::BASE_DISTANCE),
     ));
-    for i in 0..MAX_POINT_LIGHTS {
+    for i in 0..caps.point_lights.min(MAX_POINT_LIGHTS) {
         commands.spawn((
             PooledLight(i),
             PointLight {
-                color: Color::srgb(1.0, 0.72, 0.42),
+                color: Color::LinearRgba(LinearRgba::rgb(WARM_LIGHT.x, WARM_LIGHT.y, WARM_LIGHT.z)),
                 intensity: 0.0,
                 range: 4.0,
                 radius: 0.1,
@@ -220,6 +271,36 @@ fn spawn_sun(mut commands: Commands) {
             Transform::from_xyz(0.0, -50.0, 0.0),
             Visibility::Hidden,
         ));
+    }
+}
+
+/// Sun shadow biases per tier (PLAN §3.5).
+fn sun_biases(caps: &RenderCaps) -> (f32, f32) {
+    if caps.is_full() { (0.02, 0.9) } else { (0.03, 1.2) }
+}
+
+/// Sun cascades per tier (PLAN §3.5): Full 2 cascades, the first ending just past the focus; Compat 1.
+fn cascade_config(caps: &RenderCaps, distance: f32) -> CascadeShadowConfig {
+    if caps.cascades >= 2 {
+        let far = (distance * 2.4).clamp(24.0, 200.0);
+        CascadeShadowConfigBuilder {
+            num_cascades: 2,
+            minimum_distance: 1.0,
+            maximum_distance: far,
+            first_cascade_far_bound: (distance * 1.05).min(far * 0.9),
+            overlap_proportion: 0.2,
+        }
+        .build()
+    } else {
+        let far = (distance * 2.2).clamp(24.0, 200.0);
+        CascadeShadowConfigBuilder {
+            num_cascades: 1,
+            minimum_distance: 1.0,
+            maximum_distance: far,
+            first_cascade_far_bound: far,
+            overlap_proportion: 0.2,
+        }
+        .build()
     }
 }
 
@@ -237,225 +318,114 @@ fn sync_level(dev: Res<DevArgs>, q: Res<GraphicsQuality>, mut ls: ResMut<LightSt
     }
 }
 
-/// Brightness of fully lit flat ground (linear, before tonemapping) — calibrated so day art keeps its colours.
-const EXPOSURE_LIT: f32 = 1.0;
 /// Ambient-light brightness that yields albedo × 1.0 (Bevy: radiance × exposure, default EV100 9.7 ≈ 1/998).
-const AMBIENT_UNIT: f32 = 998.0;
+pub const AMBIENT_UNIT: f32 = 998.0;
 /// Directional illuminance that yields albedo × 1.0 on a surface facing the light (Lambert ÷ π).
-const SUN_UNIT: f32 = 998.0 * std::f32::consts::PI;
-/// HD-2D shadows are a bit stronger than the 2D alpha (`shade`) for readability.
-const SHADE_GAIN: f32 = 1.35;
+pub const SUN_UNIT: f32 = 998.0 * std::f32::consts::PI;
 
+/// Splits a linear colour into (colour with max channel 1, scale).
+fn color_and_scale(c: Vec3) -> (Color, f32) {
+    let m = c.max_element();
+    if m > 1e-6 && m.is_finite() {
+        let n = c / m;
+        (Color::LinearRgba(LinearRgba::rgb(n.x, n.y, n.z)), m)
+    } else {
+        (Color::WHITE, 0.0)
+    }
+}
+
+/// Phase → look → sun / moon, ambient (until L7) and the `Hd2dLight` resource.
 #[allow(clippy::too_many_arguments)]
 fn update_day(
     dev: Res<DevArgs>,
     mirror: Res<Mirror>,
-    time: Res<Time<Real>>,
+    rig: Res<CameraRig>,
+    caps: Res<RenderCaps>,
+    clock: Res<WorldClock>,
     mut day: ResMut<DayTime>,
     mut ls: ResMut<LightState>,
     mut ambient: ResMut<GlobalAmbientLight>,
+    mut hd2d: ResMut<Hd2dLight>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
-    basis: Res<Basis>,
 ) {
     let phase = dev
         .time
         .map(|t| t.rem_euclid(1.0))
         .unwrap_or_else(|| ts_sim::defs::day_phase(mirror.view.time));
+    let phase = if phase.is_finite() { phase } else { 0.3 };
     if (day.0 - phase).abs() > 1e-5 {
         day.0 = phase;
     }
     let off = ls.level == 0;
-    let (amb, shade, night, _, _) = if off {
-        day_values(0.3)
-    } else {
-        day_values(phase)
-    };
-    let (tlx, tly) = if off { (0.0, 0.26) } else { smooth_sun(phase, night) };
-    // ease towards the target direction (covers --time jumps and the remaining kinks)
-    let k = 1.0 - (-time.delta_secs() * 3.0).exp();
-    if ls.applied_level.is_none() {
-        ls.lx = tlx;
-        ls.ly = tly;
-    } else {
-        ls.lx += (tlx - ls.lx) * k;
-        ls.ly += (tly - ls.ly) * k;
-    }
+    let look = light_keys::look(if off { 0.28 } else { phase });
     ls.phase = phase;
-    ls.ambient = [amb[0] / 255.0, amb[1] / 255.0, amb[2] / 255.0];
-    ls.night = night;
-    ls.shade = shade;
+    ls.night = look.night;
+    ls.look = look;
 
-    // toward-sun direction (spec 07 §2.4): normalize(-lx, 1, -ly)
-    let to_sun = Vec3::new(-ls.lx, 1.0, -ls.ly).normalize();
-    let ndotl = to_sun.y.max(0.05);
-    // shadowed ground keeps (1 - shade·gain) of the lit brightness
-    let keep = (1.0 - shade * SHADE_GAIN).clamp(0.3, 0.95);
-    let lit = EXPOSURE_LIT * if off { 1.0 } else { 1.0 };
-    let a = lit * keep;
-    let s = (lit - a) / ndotl;
-    let col = Color::srgb(ls.ambient[0], ls.ambient[1], ls.ambient[2]).to_linear();
-    // keep the ambient colour's luminance in the light colour (night stays dark & blue)
-    ambient.color = Color::LinearRgba(LinearRgba::new(col.red, col.green, col.blue, 1.0));
-    ambient.brightness = a * AMBIENT_UNIT;
+    // key light (sun or moon)
+    let (lcol, lscale) = color_and_scale(look.light_rgb);
+    let focus = Vec3::new(rig.cur_focus.x * PX, GROUND_Y, rig.cur_focus.y * PX);
+    let (depth_bias, normal_bias) = sun_biases(&caps);
     for (mut l, mut tf) in &mut sun {
-        // moonlight is cooler; the sun warms with a low elevation
-        let tint = if night > 0.5 {
-            LinearRgba::new(col.red * 0.9, col.green * 0.95, col.blue * 1.1, 1.0)
-        } else {
-            LinearRgba::new(col.red, col.green, col.blue, 1.0)
-        };
-        l.color = Color::LinearRgba(tint);
-        l.illuminance = s * SUN_UNIT;
-        l.shadow_maps_enabled = !off;
-        let focus = if basis.valid {
-            basis.eye
-        } else {
-            Vec3::ZERO
-        };
-        *tf = Transform::from_translation(focus + to_sun * 50.0).looking_at(focus, Vec3::Y);
-    }
-    if ls.applied_level.is_none() {
-        ls.applied_level = Some(ls.level);
-    }
-}
-
-/// The single shadow cascade covers what the camera sees: its far bound follows the zoom (eye distance), so zoomed
-/// out views keep their shadows and zoomed in views get sharper ones.
-fn shadow_range(
-    rig: Res<crate::render::camera::CameraRig>,
-    mut q: Query<&mut bevy::light::CascadeShadowConfig, With<Sun>>,
-) {
-    let far = (rig.distance() * 2.6).clamp(30.0, 180.0);
-    for mut c in &mut q {
-        let cur = c.bounds.last().copied().unwrap_or(0.0);
-        if (cur - far).abs() > far * 0.08 {
-            *c = CascadeShadowConfigBuilder {
-                num_cascades: 1,
-                minimum_distance: 1.0,
-                maximum_distance: far,
-                first_cascade_far_bound: far,
-                overlap_proportion: 0.2,
-            }
-            .build();
+        l.color = lcol;
+        l.illuminance = look.light_mult * lscale * SUN_UNIT;
+        l.shadow_maps_enabled = !off && look.light_mult > 1e-3;
+        l.contact_shadows_enabled = caps.prepass_effects && ls.level >= 2;
+        l.shadow_depth_bias = depth_bias;
+        l.shadow_normal_bias = normal_bias;
+        let want = Transform::from_translation(focus + look.to_light * 50.0).looking_at(focus, Vec3::Y);
+        if *tf != want {
+            *tf = want;
         }
     }
-}
 
-/// Camera post-processing per level (Hdr + Bloom + Vignette at level 2, tonemapping always).
-fn camera_post(
-    mut commands: Commands,
-    mut ls: ResMut<LightState>,
-    mut cams: Query<(Entity, Has<Bloom>, Option<&mut Vignette>), With<RtsCamera>>,
-) {
-    let Ok((e, has_bloom, vignette)) = cams.single_mut() else {
-        return;
-    };
-    let full = ls.level >= 2;
-    let level_changed = ls.applied_level != Some(ls.level) || (full != has_bloom);
-    if level_changed {
-        let mut ec = commands.entity(e);
-        ec.insert((Hdr, Tonemapping::Linear));
-        if full {
-            ec.insert((
-                Bloom {
-                    intensity: 0.12,
-                    ..Bloom::NATURAL
-                },
-                Vignette {
-                    intensity: 0.75,
-                    radius: 0.85,
-                    smoothness: 2.0,
-                    roundness: 1.0,
-                    color: Color::srgb_u8(8, 10, 28),
-                    ..default()
-                },
-            ));
-        } else {
-            ec.remove::<(Bloom, Vignette)>();
+    // ambient: the open-zone sky fill until the materials add it themselves (L7)
+    let fill_on = hd2d_fill_active();
+    if fill_on {
+        if ambient.brightness != 0.0 {
+            *ambient = GlobalAmbientLight::NONE;
         }
-        ls.applied_level = Some(ls.level);
-    } else if let Some(mut v) = vignette {
-        let want = (0.75 + 0.2 * ls.night) * 0.6;
-        if (v.intensity - want).abs() > 0.01 {
-            v.intensity = want;
-        }
-    }
-}
-
-/// Level-2 "diorama" post pass (spec 07 §6): tilt-shift bands + sun shafts (`shaders/light_post.wesl`), on the game
-/// camera only while the light level is 2.
-#[derive(Component, ExtractComponent, Clone, Copy, ShaderType, Default, Debug)]
-#[extract_app(RenderApp)]
-pub struct DioramaPost {
-    /// top band fraction, bottom band fraction, blur radius (px at 720 rows), band strength
-    pub band: Vec4,
-    /// sun strength, lean, time (s), unused
-    pub shafts: Vec4,
-    /// linear shaft colour × gain
-    pub shaft_color: Vec4,
-}
-
-impl FullscreenMaterial for DioramaPost {
-    fn fragment_shader() -> ShaderRef {
-        "embedded://ts_client/render/shaders/light_post.wesl".into()
+    } else {
+        let (c, s) = color_and_scale(look.fill_up(1.0));
+        ambient.color = c;
+        ambient.brightness = s * AMBIENT_UNIT;
     }
 
-    // After tonemapping: the default slot (before tonemapping) is unordered with respect to Bloom and the effect stack
-    // (vignette) and their main-texture ping-pong, which garbles the frame. Here it runs strictly after both.
-    fn schedule_configs(system: ScheduleConfigs<BoxedSystem>) -> ScheduleConfigs<BoxedSystem> {
-        system
-            .in_set(bevy::core_pipeline::Core3dSystems::PostProcess)
-            .after(bevy::core_pipeline::tonemapping::tonemapping)
-    }
+    // HD-2D uniform + light data for the materials / other modules
+    let tiles = mirror
+        .map()
+        .map(|m| Vec2::new(m.w.max(1) as f32, m.h.max(1) as f32))
+        .unwrap_or(Vec2::new(ts_sim::MAP_W as f32, ts_sim::MAP_H as f32));
+    let fill_scale = if fill_on { 1.0 } else { 0.0 };
+    // whole seconds: the materials are re-pushed at most every 0.5 s anyway
+    let t = (clock.t % 100_000.0).floor() as f32;
+    hd2d.uniform = Hd2dLightUniform::from_look(&look, tiles, fill_scale, t);
+    hd2d.sun_dir = look.to_light;
+    let lc = look.light_rgb * look.light_mult;
+    hd2d.light_color = LinearRgba::rgb(lc.x, lc.y, lc.z);
+    hd2d.haze = Color::LinearRgba(LinearRgba::rgb(look.haze.x, look.haze.y, look.haze.z));
+    hd2d.night = look.night;
+    hd2d.lit = !off;
 }
 
-/// Tilt-shift bands of `Light.post` step 4: `top = 22 %`, `bottom = 18 %` of the screen height.
-const BAND_TOP: f32 = 0.22;
-const BAND_BOTTOM: f32 = 0.18;
-/// Blur radius of the bands (px at 720 rows; the 2D game blurs a quarter-resolution copy ≈ 3-4 px).
-const BAND_BLUR: f32 = 4.5;
-/// Shaft brightness (added to the tonemapped frame like the 2D shafts: net alpha `0.085·sun·(0.6..1)`).
-const SHAFT_GAIN: f32 = 1.0;
-
-/// Adds / removes / updates the diorama pass (`Light.shafts`: `sun = (1 - night)·(0.45 + 0.55·|lx|)`, lean `-lx/2`,
-/// presentation time so the shafts stop while the game is paused, addenda L3).
-fn update_diorama(
-    mut commands: Commands,
+/// Shadow map size per quality level and the cascades following the zoom (PLAN §3.5).
+fn shadow_setup(
+    caps: Res<RenderCaps>,
     ls: Res<LightState>,
-    clock: Res<WorldClock>,
-    state: Res<State<AppState>>,
-    mut cams: Query<(Entity, Option<&mut DioramaPost>), With<RtsCamera>>,
+    rig: Res<CameraRig>,
+    mut map: ResMut<DirectionalLightShadowMap>,
+    mut q: Query<&mut CascadeShadowConfig, With<Sun>>,
+    mut last_distance: Local<f32>,
 ) {
-    let Ok((e, post)) = cams.single_mut() else {
-        return;
-    };
-    let want = ls.level >= 2 && matches!(state.get(), AppState::InGame | AppState::Menu);
-    if !want {
-        if post.is_some() {
-            commands.entity(e).remove::<DioramaPost>();
-        }
-        return;
+    let size = if ls.level >= 2 { caps.sun_map as usize } else { 1024 };
+    if map.size != size {
+        map.size = size;
     }
-    let sun = (1.0 - ls.night) * (0.45 + 0.55 * ls.lx.abs());
-    let c = Color::srgb_u8(255, 244, 210).to_linear();
-    let v = DioramaPost {
-        band: Vec4::new(BAND_TOP, BAND_BOTTOM, BAND_BLUR, 1.0),
-        shafts: Vec4::new(
-            if sun > 0.05 { sun } else { 0.0 },
-            -ls.lx * 0.5,
-            (clock.t % 100_000.0) as f32,
-            0.0,
-        ),
-        shaft_color: Vec4::new(c.red, c.green, c.blue, 0.0) * SHAFT_GAIN,
-    };
-    match post {
-        Some(mut p) => {
-            if p.band != v.band || p.shafts != v.shafts || p.shaft_color != v.shaft_color {
-                *p = v;
-            }
-        }
-        None => {
-            commands.entity(e).insert(v);
+    let d = rig.distance();
+    if (d - *last_distance).abs() > *last_distance * 0.08 || q.iter().any(|c| c.bounds.is_empty()) {
+        *last_distance = d;
+        for mut c in &mut q {
+            *c = cascade_config(&caps, d);
         }
     }
 }
@@ -464,18 +434,22 @@ fn clear_candidates(mut c: ResMut<LightCandidates>) {
     c.list.clear();
 }
 
-/// Night halos: additive glow sprites at the light sources (`r·0.62`, alpha `0.3·night·power_eff`).
+/// Night halos: additive glow sprites at the light sources (`r·0.62`, alpha `0.3·night·power_eff`). Only without
+/// bloom (quality 0, `--post off`): Octopath has no sprite halos, bloom does that job (PLAN §3.8).
+#[allow(clippy::too_many_arguments)]
 fn draw_halos(
     atlas: Res<SpriteAtlas>,
     sheets: Res<Sheets>,
     basis: Res<Basis>,
     ls: Res<LightState>,
+    post: Res<crate::render::post::PostState>,
     clock: Res<WorldClock>,
     cands: Res<LightCandidates>,
     mut batches: ResMut<SpriteBatches>,
 ) {
-    // `Light.apply` step 2: halos belong to light levels 1 and 2 (spec 07 §5, §7)
-    if !atlas.ready || !basis.valid || ls.level < 1 || ls.night <= 0.02 || sheets.glow == NONE {
+    // the camera's actual bloom (also honours the browser's `?nopost` and the quality level)
+    let bloom_on = post.flags.bloom;
+    if bloom_on || !atlas.ready || !basis.valid || ls.night <= 0.02 || sheets.glow == NONE {
         return;
     }
     let t = clock.t as f32;
@@ -511,16 +485,38 @@ fn draw_halos(
     }
 }
 
+/// Shadowed point-light slots held across frames (hysteresis).
+#[derive(Default)]
+struct ShadowSlots {
+    /// position of the chosen source and the time it got the slot
+    chosen: Vec<(Vec3, f64)>,
+}
+
+/// Same light source as last frame (sources have no id; they move at most a little).
+fn same_source(a: Vec3, b: Vec3) -> bool {
+    a.distance_squared(b) < 0.35 * 0.35
+}
+
 /// Picks the strongest / nearest candidates and updates the pooled point lights.
+#[allow(clippy::too_many_arguments)]
 fn place_point_lights(
     basis: Res<Basis>,
     ls: Res<LightState>,
+    caps: Res<RenderCaps>,
     clock: Res<WorldClock>,
+    time: Res<Time<Real>>,
     mut cands: ResMut<LightCandidates>,
+    mut slots: Local<ShadowSlots>,
     mut q: Query<(&PooledLight, &mut PointLight, &mut Transform, &mut Visibility)>,
 ) {
     let t = clock.t as f32;
-    let on = ls.level >= 1 && ls.night > 0.05;
+    let now = time.elapsed_secs_f64();
+    let active = match ls.level {
+        0 => 0,
+        1 => POINT_LIGHTS_LIGHT_QUALITY.min(caps.point_lights),
+        _ => caps.point_lights,
+    };
+    let shadow_n = if ls.level >= 2 { caps.point_shadows } else { 0 };
     let centre = {
         let c = basis.cull;
         Vec3::new(
@@ -529,27 +525,76 @@ fn place_point_lights(
             (c[1] + c[3]) * 0.5 / ts_sim::TILE,
         )
     };
-    if on {
-        cands.list.sort_by(|a, b| {
-            let da = (a.pos - centre).with_y(0.0).length_squared() / (a.power * a.r).max(1e-3);
-            let db = (b.pos - centre).with_y(0.0).length_squared() / (b.power * b.r).max(1e-3);
+    let list = &mut cands.list;
+    list.retain(|l| l.pos.is_finite() && l.r.is_finite() && l.r > 0.0 && l.power.is_finite() && l.power > 0.0);
+    // by day the warm pools only read in shade (L5); coloured VFX lights (explosions, heals) keep at least half their
+    // strength so they still light the ground in their colour (L7)
+    let night_k = 0.04 + 0.96 * ls.night;
+    let day_k = |l: &LightSrc| if l.color == WARM_LIGHT { night_k } else { night_k.max(0.5) };
+    // shadow slots: keep held sources that still exist; fill free slots with the nearest shadow candidates. A pool
+    // dimmed by daylight casts no visible shadow: it gets no cube map (6 shadow passes saved per slot).
+    let mut shadowed: Vec<usize> = Vec::new();
+    if shadow_n > 0 {
+        let mut by_dist: Vec<usize> =
+            (0..list.len()).filter(|&i| list[i].shadow && day_k(&list[i]) >= SHADOW_MIN_DAY_K).collect();
+        by_dist.sort_by(|&a, &b| {
+            let da = (list[a].pos - centre).with_y(0.0).length_squared();
+            let db = (list[b].pos - centre).with_y(0.0).length_squared();
             da.total_cmp(&db)
         });
+        let wanted: Vec<usize> = by_dist.iter().copied().take(shadow_n).collect();
+        let mut next: Vec<(Vec3, f64)> = Vec::new();
+        for &(pos, since) in &slots.chosen {
+            let Some(i) = by_dist.iter().copied().find(|&i| same_source(list[i].pos, pos)) else {
+                continue;
+            };
+            // a held source that is no longer wanted gives its slot up after the hold time
+            if wanted.contains(&i) || now - since < SHADOW_SLOT_HOLD {
+                next.push((list[i].pos, since));
+                shadowed.push(i);
+            }
+        }
+        for &i in &wanted {
+            if shadowed.len() >= shadow_n {
+                break;
+            }
+            if !shadowed.contains(&i) {
+                next.push((list[i].pos, now));
+                shadowed.push(i);
+            }
+        }
+        slots.chosen = next;
+    } else {
+        slots.chosen.clear();
     }
+    // the remaining pool: nearest / strongest first
+    let mut rest: Vec<usize> = (0..list.len()).filter(|i| !shadowed.contains(i)).collect();
+    rest.sort_by(|&a, &b| {
+        let score = |l: &LightSrc| (l.pos - centre).with_y(0.0).length_squared() / (l.power * l.r).max(1e-3);
+        score(&list[a]).total_cmp(&score(&list[b]))
+    });
+    let order: Vec<usize> = shadowed.iter().copied().chain(rest).take(active).collect();
     for (pl, mut light, mut tf, mut vis) in &mut q {
-        let src = if on { cands.list.get(pl.0) } else { None };
+        let src = order.get(pl.0).map(|&i| (list[i], pl.0 < shadowed.len()));
         match src {
-            Some(l) => {
+            Some((l, shadow)) => {
                 let pe = power_eff(l.power, l.flick, l.seed, t);
-                let k = pe * (0.25 + 0.75 * ls.night);
-                light.range = l.r / ts_sim::TILE * 1.1;
-                light.intensity = 9_000.0 * k * (l.r / 200.0).powi(2);
-                tf.translation = l.pos + Vec3::Y * 0.3 + basis.toward * 0.4;
+                let rk = l.r / 200.0;
+                light.range = l.r / ts_sim::TILE * POOL_RANGE;
+                light.intensity = POOL_LUMENS * pe * day_k(&l) * rk * rk;
+                light.color = Color::LinearRgba(LinearRgba::rgb(l.color.x, l.color.y, l.color.z));
+                if light.shadow_maps_enabled != shadow {
+                    light.shadow_maps_enabled = shadow;
+                }
+                tf.translation = l.pos + Vec3::Y * (LIGHT_LIFT * rk).clamp(LIGHT_LIFT_RANGE.0, LIGHT_LIFT_RANGE.1);
                 if *vis != Visibility::Inherited {
                     *vis = Visibility::Inherited;
                 }
             }
             None => {
+                if light.shadow_maps_enabled {
+                    light.shadow_maps_enabled = false;
+                }
                 if *vis != Visibility::Hidden {
                     *vis = Visibility::Hidden;
                 }
@@ -563,44 +608,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn day_keys_match_spec_timeline() {
-        // phase 0.1 (match start): full day
+    fn legacy_day_values() {
         let (a, s, n, _, _) = day_values(0.1);
         assert_eq!(a, [255.0, 251.0, 240.0]);
         assert!((s - 0.3).abs() < 1e-6);
         assert_eq!(n, 0.0);
-        // golden hour
-        let (a, _, n, _, _) = day_values(0.6);
-        assert_eq!(a, [255.0, 206.0, 150.0]);
-        assert!((n - 0.187).abs() < 0.01);
-        // full night: moon direction
-        let (a, s, n, lx, ly) = day_values(0.8);
+        let (a, _, n, lx, ly) = day_values(0.8);
         assert_eq!(a, [108.0, 124.0, 196.0]);
-        assert!((s - 0.14).abs() < 1e-6);
         assert_eq!(n, 1.0);
         assert_eq!((lx, ly), (-0.55, 0.34));
-        // phase 0 → k = 0, dawn colour
-        let (a, _, _, _, _) = day_values(0.0);
-        assert_eq!(a, [255.0, 200.0, 172.0]);
-    }
-
-    #[test]
-    fn sun_is_continuous() {
-        let mut prev = None;
-        for i in 0..=1000 {
-            let p = i as f32 / 1000.0;
-            let (_, _, n, _, _) = day_values(p);
-            let (lx, ly) = smooth_sun(p, n);
-            if let Some((px, py)) = prev {
-                let d: f32 = ((lx - px) as f32).abs() + ((ly - py) as f32).abs();
-                // wrap (1.0 → 0.0) stays continuous too: both at the rising sun
-                assert!(d < 0.12, "jump at phase {p}: {d}");
-            }
-            prev = Some((lx, ly));
-        }
-        let (lx0, _) = smooth_sun(0.0, day_values(0.0).2);
-        let (lx1, _) = smooth_sun(0.999, day_values(0.999).2);
-        assert!((lx0 - lx1).abs() < 0.2);
     }
 
     #[test]
@@ -609,5 +625,24 @@ mod tests {
             let v = power_eff(1.0, 0.35, 3.0, i as f32 * 0.1);
             assert!((0.65..=1.0001).contains(&v));
         }
+    }
+
+    #[test]
+    fn cascades_per_tier() {
+        let full = cascade_config(&RenderCaps::full_native(), 26.0);
+        assert_eq!(full.bounds.len(), 2);
+        assert!((full.bounds[0] - 26.0 * 1.05).abs() < 0.5, "{:?}", full.bounds);
+        assert!((full.bounds[1] - 26.0 * 2.4).abs() < 0.5);
+        let compat = cascade_config(&RenderCaps::compat(), 26.0);
+        assert_eq!(compat.bounds.len(), 1);
+        assert!((compat.bounds[0] - 26.0 * 2.2).abs() < 0.5);
+    }
+
+    #[test]
+    fn light_colour_split() {
+        let (c, s) = color_and_scale(Vec3::new(2.0, 1.0, 0.5));
+        assert_eq!(s, 2.0);
+        assert_eq!(c, Color::LinearRgba(LinearRgba::rgb(1.0, 0.5, 0.25)));
+        assert_eq!(color_and_scale(Vec3::ZERO).1, 0.0);
     }
 }

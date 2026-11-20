@@ -157,8 +157,8 @@ const fn rgb(hex: u32) -> [u8; 3] {
 const EDGE_FILL: [u8; 3] = rgb(0x2b4450);
 /// Shadowed grass between the tufts at a wall foot.
 const TUFT_FILL: [u8; 3] = rgb(0x3c7662);
-/// Water behind the foam lip of a wet foot.
-const WET_FILL: [u8; 3] = rgb(0x47aba9);
+/// Water behind the foam lip of a wet foot (= the HD-2D shallows colour of `water::WATER_SHALLOW`).
+const WET_FILL: [u8; 3] = rgb(0x3d8a85);
 /// Mint shore rim of the flat set (spec 09 §3.2), dropped in overlays.
 const MINT: [u8; 3] = rgb(0xc6f0db);
 /// Rounded cap corners.

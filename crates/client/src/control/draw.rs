@@ -226,3 +226,43 @@ pub fn drag_box(
         (None, Err(_)) => {}
     }
 }
+
+/// Dev probe (`TS_PICK_GRID=<step px>`, native): runs `pick_at` on a screen grid every frame and marks each grid
+/// point with the class it picks (unit red, building blue, capture point yellow, sheep white, node green), drawn on
+/// the ground under the point. Used to check the 3D-model picking gate (PLAN §6.6 C1, G11) in screenshots.
+pub fn pick_probe(ctx: Ctx, mut solid: Gizmos<CtlGizmos>, mut step: Local<Option<f32>>) {
+    let s = *step.get_or_insert_with(|| {
+        std::env::var("TS_PICK_GRID")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(0.0, |v| if v <= 1.0 { 12.0 } else { v.max(4.0) })
+    });
+    if s <= 0.0 || !ctx.view.ok {
+        return;
+    }
+    use ts_sim::cmd::EntityRef as E;
+    let map = ctx.mirror.map();
+    let vp = ctx.view.viewport;
+    let mut y = vp.min.y + s * 0.5;
+    while y < vp.max.y {
+        let mut x = vp.min.x + s * 0.5;
+        while x < vp.max.x {
+            let p = Vec2::new(x, y);
+            let g = ctx.view.ground_at(map, p);
+            if let (Some(e), Some(g)) = (ctx.pick_at(p, g), g) {
+                let col = match e {
+                    E::Unit(_) => Color::srgb(1.0, 0.1, 0.1),
+                    E::Building(_) => Color::srgb(0.2, 0.4, 1.0),
+                    E::Point(_) => Color::srgb(1.0, 0.9, 0.1),
+                    E::Sheep(_) => Color::WHITE,
+                    E::Node(_) => Color::srgb(0.1, 0.9, 0.2),
+                };
+                let c = gp(map, g.x, g.y);
+                let d = 2.5 * PX;
+                solid.line(c - Vec3::X * d, c + Vec3::X * d, col);
+            }
+            x += s;
+        }
+        y += s;
+    }
+}

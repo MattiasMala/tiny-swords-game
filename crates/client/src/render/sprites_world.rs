@@ -9,6 +9,10 @@
 //   node amounts, point owners); hits and light sources of scenery are refreshed every frame.
 // * `draw_dynamic`: units (interpolated, local animT, hurt flash), buildings (+ ghosts of remembered enemy buildings,
 //   construction, fire, palisades), sheep, projectiles, pickups, ducks, event props.
+// * HD-2D (docs/hd2d/PLAN.md §3.4, §4.1, §6.3): every kind `ModelLibrary::covers()` is skipped here together with its
+//   pick box, proxy shadow and socket light (MODELS draws / pushes them); the sprite code stays as the fail-soft
+//   fallback. Damage fires sit on the model's fire anchors; capture-point pennants at the model's `top_px`. 2D props
+//   use the user's presentation modes (`prop_mode`: ground decals, crossed quads, upright billboards).
 
 use crate::assets::{SheetId, SpriteAtlas};
 use crate::link::GameEventMsg;
@@ -16,9 +20,10 @@ use crate::mirror::Mirror;
 use crate::render::anim::{AnimKey, UnitAnims, UnitSheetCache, WorldClock, anim_frame, hash01};
 use crate::render::consts::PX;
 use crate::render::light::{LightCandidates, LightSrc};
+use crate::render::models::{ModelKind, ModelLibrary, PickupModel};
 use crate::render::sprites::{
     Basis, DrawStage, Flavor, Ghost, HitTarget, Layer, Painter, SpriteBatches, SpriteHit,
-    SpriteHits, SpriteOpts, drawable, foot_world, prio,
+    SpriteHits, SpriteMode, SpriteOpts, drawable, foot_world, prio,
 };
 use crate::render::terrain::FogTexture;
 use bevy::platform::collections::{HashMap, HashSet};
@@ -63,6 +68,103 @@ pub const FLAT_PROPS: [PropKind; 18] = [
 /// Hurt flash colour (sim `hurtT > 0`).
 const HURT_TINT: [f32; 4] = [2.2, 1.5, 1.5, 1.0];
 
+/// HD-2D gain of flames / explosions / heals (`Flavor::Emissive` vertex colour: HDR, blooms).
+pub const FLAME_GAIN: f32 = 3.0;
+/// Units whose foot is this close (px) to a building footprint are pulled towards the camera (billboard lean vs
+/// model walls, PLAN §3.4).
+const WALL_NEAR: f32 = 32.0;
+const WALL_PULL: f32 = 0.22;
+
+/// 2D presentation of a prop (the user's list, PLAN §3.4): ground decals, crossed quads, upright billboards.
+pub fn prop_mode(k: PropKind) -> SpriteMode {
+    use PropKind as P;
+    match k {
+        P::Puddle
+        | P::Pebbles
+        | P::Lilypads
+        | P::Clover
+        | P::Flowers
+        | P::FlowersRed
+        | P::FlowersBlue
+        | P::FlowersWhite => SpriteMode::Decal,
+        P::Grass | P::TallGrass | P::Ferns | P::Reeds | P::Mushrooms => SpriteMode::Crossed,
+        _ => SpriteMode::Upright,
+    }
+}
+
+/// Model kind of a decor / event prop (`chest_open` events use `ModelKind::ChestOpen` when the library covers it).
+pub fn prop_model(lib: &ModelLibrary, k: PropKind) -> Option<ModelKind> {
+    if k == PropKind::ChestOpen && lib.covers(ModelKind::ChestOpen) {
+        return Some(ModelKind::ChestOpen);
+    }
+    let m = ModelKind::Prop(k);
+    lib.covers(m).then_some(m)
+}
+
+/// Model kind of a resource node in its current state (stage by amount, stump when felled); `None` = always 2D.
+pub fn node_model(n: &NodeInfo, amount: f32) -> Option<ModelKind> {
+    Some(match n.kind {
+        NodeKind::Tree if amount <= 0.0 => ModelKind::Stump(n.variant % 4 + 1),
+        NodeKind::Tree => return None,
+        NodeKind::Gold if n.big => ModelKind::GoldBig,
+        NodeKind::Gold => ModelKind::GoldStage(gold_stage(amount) as u8 + 1),
+        NodeKind::Stone if n.big => ModelKind::StoneBig,
+        NodeKind::Stone => ModelKind::Stone(stone_stage(amount) as u8 + 1),
+    })
+}
+
+/// Gold stone sprite stage 0..5 by remaining amount.
+#[inline]
+fn gold_stage(amount: f32) -> usize {
+    ((amount / 40.0).ceil() as i32).clamp(1, 6) as usize - 1
+}
+
+/// Stone sprite stage 0..2 by remaining amount.
+#[inline]
+fn stone_stage(amount: f32) -> usize {
+    if amount > 190.0 {
+        2
+    } else if amount > 80.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Model kind of a building (palisades are `ModelKind::Wall`).
+#[inline]
+pub fn building_model(kind: BuildingKind) -> ModelKind {
+    if kind == BuildingKind::Wall {
+        ModelKind::Wall
+    } else {
+        ModelKind::Building(kind)
+    }
+}
+
+/// Signature of everything SPRITES skips or anchors differently when the model library covers it (static layer key).
+fn coverage_sig(lib: &ModelLibrary) -> u64 {
+    let mut kinds: Vec<ModelKind> = Vec::with_capacity(128);
+    kinds.extend(BuildingKind::ALL.iter().map(|&k| building_model(k)));
+    kinds.extend(PointKind::ALL.iter().map(|&k| ModelKind::Point(k)));
+    kinds.extend((1..=6).map(ModelKind::GoldStage));
+    kinds.extend((1..=3).map(ModelKind::Stone));
+    kinds.extend((1..=4).flat_map(|v| [ModelKind::Stump(v), ModelKind::Rock(v), ModelKind::WaterRock(v)]));
+    kinds.extend([ModelKind::GoldBig, ModelKind::StoneBig, ModelKind::Chest, ModelKind::ChestOpen]);
+    kinds.extend(PropKind::ALL.iter().map(|&k| ModelKind::Prop(k)));
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, k) in kinds.iter().enumerate() {
+        if lib.covers(*k) {
+            acc ^= i as u64 + 1;
+            acc = acc.wrapping_mul(0x0100_0000_01b3);
+            if let Some(t) = lib.top_px(*k, 0) {
+                acc ^= t.to_bits() as u64;
+                acc = acc.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    acc
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Sheets
 // ---------------------------------------------------------------------------------------------------------------
@@ -106,6 +208,14 @@ pub struct Sheets {
     pub ring: SheetId,
     pub ring_big: SheetId,
     pub glow: SheetId,
+    /// soft contact blob under units / sheep (HD-2D §3.4)
+    pub blob: SheetId,
+    /// 16-frame ripple ring around 3D water rocks (§3.9)
+    pub ripple: SheetId,
+    /// soft round speck (motes, fireflies, embers)
+    pub spark: SheetId,
+    /// socket FX sheets `Models/FX/{fire,candle,sparkle,smoke}.png` (`assets::MODEL_FX_SHEETS` order)
+    pub model_fx: [SheetId; 4],
 }
 
 pub const NONE: SheetId = u32::MAX;
@@ -148,6 +258,10 @@ impl Default for Sheets {
             ring: NONE,
             ring_big: NONE,
             glow: NONE,
+            blob: NONE,
+            ripple: NONE,
+            spark: NONE,
+            model_fx: [NONE; 4],
         }
     }
 }
@@ -248,6 +362,12 @@ impl Sheets {
         s.ring = g("gen:ring");
         s.ring_big = g("gen:ring_big");
         s.glow = g("gen:glow");
+        s.blob = g("gen:blob");
+        s.ripple = g("gen:ripple");
+        s.spark = g("gen:spark");
+        for (i, p) in crate::assets::MODEL_FX_SHEETS.iter().enumerate() {
+            s.model_fx[i] = g(p.0);
+        }
         s
     }
 
@@ -300,7 +420,7 @@ pub struct Scenery {
     /// decor indices of the rubber ducks (drawn every frame on the dynamic layer)
     ducks: Vec<u32>,
     /// static light sources (campfire / shrine props): world pos, radius px, power, seed, flicker
-    lights: Vec<(Vec2, f32, f32, f32, f32)>,
+    lights: Vec<(Vec2, f32, f32, f32, f32, PropKind)>,
 }
 
 impl Scenery {
@@ -394,10 +514,10 @@ impl Scenery {
                 }
                 DecorKind::Cloud => continue,
                 DecorKind::Prop(PropKind::Campfire) => {
-                    self.lights.push((Vec2::new(d.x, d.y), 290.0, 1.25, d.x, 0.35))
+                    self.lights.push((Vec2::new(d.x, d.y), 200.0, 1.25, d.x, 0.35, PropKind::Campfire))
                 }
                 DecorKind::Prop(PropKind::Shrine) => {
-                    self.lights.push((Vec2::new(d.x, d.y), 150.0, 0.7, d.x, 0.35))
+                    self.lights.push((Vec2::new(d.x, d.y), 120.0, 0.7, d.x, 0.35, PropKind::Shrine))
                 }
                 _ => {}
             }
@@ -469,7 +589,7 @@ impl Plugin for SpritesWorldPlugin {
                 (
                     (resolve_sheets, index_scenery, collect_props)
                         .in_set(crate::render::sprites::SpriteSystems::Prepare),
-                    (draw_static, draw_units, draw_buildings, draw_misc)
+                    (draw_static, draw_units, draw_buildings, draw_misc, draw_gallery_2d)
                         .chain()
                         .in_set(DrawStage::Fill),
                 )
@@ -583,6 +703,8 @@ fn draw_static(
     fog: Option<Res<FogTexture>>,
     clock: Res<WorldClock>,
     scenery: Res<Scenery>,
+    models: Res<ModelLibrary>,
+    mut cov: Local<(bool, u64)>,
     mut batches: ResMut<SpriteBatches>,
     mut hits: ResMut<SpriteHits>,
     mut lights: ResMut<LightCandidates>,
@@ -592,6 +714,10 @@ fn draw_static(
     };
     if !sheets.ready || scenery.generation != Some(mirror.generation) || batches.pages == 0 {
         return;
+    }
+    // coverage of the model library (kinds switch to models one by one): recomputed only when the library changed
+    if models.is_changed() || !cov.0 {
+        *cov = (true, coverage_sig(&models));
     }
     let fog = Fog(fog.as_deref());
     let t = clock.t;
@@ -611,7 +737,10 @@ fn draw_static(
     mirror.generation.hash(&mut h);
     basis.right.x.to_bits().hash(&mut h);
     basis.up.y.to_bits().hash(&mut h);
+    // sun-facing shadow proxies: rebuild when the sun azimuth moved by ~0.5° (also while paused / at --time jumps)
+    ((basis.shadow_right.z.atan2(basis.shadow_right.x) * 120.0).round() as i32).hash(&mut h);
     batches.lit.hash(&mut h);
+    cov.1.hash(&mut h);
     let key = h.finish();
     let rebuild = batches.static_key != Some(key);
     if rebuild {
@@ -639,6 +768,10 @@ fn draw_static(
                             continue;
                         }
                         let amount = amounts.get(i as usize).copied().unwrap_or(0.0);
+                        // drawn as a model (MODELS pushes its pick box and the gold-vein light)
+                        if node_model(&n, amount).is_some_and(|k| models.covers(k)) {
+                            continue;
+                        }
                         let foot = foot_world(map, n.x, n.y);
                         if rebuild {
                             draw_node(&mut p, &sheets, i, &n, amount, foot, t, fog.tint_step(n.ex, n.ey));
@@ -668,13 +801,13 @@ fn draw_static(
                             );
                         }
                         if n.kind == NodeKind::Gold && amount > 0.0 {
-                            lights.push(LightSrc {
-                                pos: foot + Vec3::Y * 0.2,
-                                r: 120.0,
-                                power: 0.4,
-                                seed: i as f32,
-                                flick: 0.2,
-                            });
+                            lights.push(LightSrc::warm(
+                                foot + Vec3::Y * 0.2,
+                                120.0,
+                                0.08,
+                                i as f32,
+                                0.2,
+                            ));
                         }
                     }
                     Item::Decor(i) => {
@@ -685,7 +818,7 @@ fn draw_static(
                         if !fog.knows(d.x, d.y) {
                             continue;
                         }
-                        draw_decor(&mut p, &sheets, map, &d, t, fog.tint_step(d.x, d.y));
+                        draw_decor(&mut p, &sheets, &models, map, &d, t, fog.tint_step(d.x, d.y));
                     }
                     Item::Point(i) => {
                         let (pos, kind) = scenery.points[i as usize];
@@ -696,23 +829,27 @@ fn draw_static(
                         let owner = pv.and_then(|v| v.owner);
                         let foot = foot_world(map, pos.x, pos.y);
                         let def = kind.def();
+                        let model = ModelKind::Point(kind);
+                        let covered = models.covers(model);
+                        // screen height of the body in sprite px (model: projected height, §4.7)
+                        let top_px = models.top_px(model, 0).unwrap_or(def.ay as f32);
                         if rebuild {
                             let tint = fog.tint_step(pos.x, pos.y - TILE);
                             let sh = sheets.points[kind.index()];
-                            if sh != super::sprites_world::NONE {
+                            if sh != NONE && !covered {
                                 p.sprite(Layer::Static, Flavor::Lit, sh, 0, foot, SpriteOpts {
                                     color: tint,
                                     ..default()
                                 });
                             }
-                            // owner pennant (drawPennant at (x, top - 34), s 0.5)
+                            // owner pennant (drawPennant at (x, top - 34), s 0.5), stays 2D on models
                             if let Some(o) = owner {
                                 let c = color_of(&mirror, o);
                                 let pen = sheets.pennant[c.index()];
                                 if pen != NONE {
                                     let f = *atlas.frame(pen, 0);
                                     let s = 0.5;
-                                    let top = def.ay as f32 + 34.0;
+                                    let top = top_px + 34.0;
                                     // anchor = bottom centre of the pennant
                                     p.frame(Layer::Static, Flavor::Lit, &f, 45.0, 108.0, foot, SpriteOpts {
                                         scale: s,
@@ -723,6 +860,10 @@ fn draw_static(
                                     });
                                 }
                             }
+                        }
+                        if covered {
+                            // MODELS pushes the pick box (OBB) and the owned-point light
+                            continue;
                         }
                         let (hx, top) = (64.0 + 4.0, def.ay as f32 * 0.85);
                         push_hit(
@@ -738,29 +879,33 @@ fn draw_static(
                             pos,
                         );
                         if owner.is_some() {
-                            lights.push(LightSrc {
-                                pos: foot + basis.up * (def.ay as f32 * 0.3),
-                                r: 220.0,
-                                power: 0.9,
-                                seed: i as f32,
-                                flick: 0.12,
-                            });
+                            lights.push(LightSrc::warm(
+                                foot + basis.up * (def.ay as f32 * 0.3),
+                                160.0,
+                                0.9,
+                                i as f32,
+                                0.12,
+                            ));
                         }
                     }
                 }
             }
         }
     }
-    // static light props in view
-    for &(pos, r, power, seed, flick) in &scenery.lights {
+    // static light props in view (models push theirs at the FX sockets)
+    for &(pos, r, power, seed, flick, kind) in &scenery.lights {
+        if prop_model(&models, kind).is_some() {
+            continue;
+        }
         if basis.in_view(pos.x, pos.y, 300.0) && fog.knows(pos.x, pos.y) {
-            lights.push(LightSrc {
-                pos: foot_world(map, pos.x, pos.y) + basis.up * 18.0,
+            // the flame of the sprite (≈ 18 px above the foot on the billboard)
+            lights.push(LightSrc::warm(
+                foot_world(map, pos.x, pos.y) + basis.up * 18.0,
                 r,
                 power,
                 seed,
                 flick,
-            });
+            ));
         }
     }
 }
@@ -871,9 +1016,11 @@ fn bottom_centre(p: &mut Painter, sh: SheetId, foot: Vec3, flavor: Flavor, color
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_decor(
     p: &mut Painter,
     sheets: &Sheets,
+    models: &ModelLibrary,
     map: &Map,
     d: &ts_sim::map::Decor,
     t: f64,
@@ -893,6 +1040,9 @@ fn draw_decor(
             }
         }
         DecorKind::Rock => {
+            if models.covers(ModelKind::Rock(v as u8 + 1)) {
+                return;
+            }
             let sh = sheets.rock[v];
             if sh != NONE {
                 let f = *p.atlas.frame(sh, 0);
@@ -903,6 +1053,17 @@ fn draw_decor(
             }
         }
         DecorKind::WaterRock => {
+            let wk = ModelKind::WaterRock(v as u8 + 1);
+            if models.covers(wk) {
+                // the 3D rock has no ripple: animated ring decal on the water (W1), centred on the model (its origin
+                // lies `front_z` north of the foot) and sized to its projected width
+                let (cy, hx) = models
+                    .placement(wk, 0)
+                    .map(|pl| (d.y - pl.front_z / PX, (pl.width_px * 0.5 + 8.0).clamp(16.0, 40.0)))
+                    .unwrap_or((d.y, 34.0));
+                crate::render::fx_ambient::water_rock_ring(p, sheets, d.x, cy, hx, d.phase, t, tint);
+                return;
+            }
             let sh = sheets.water_rock[v];
             if sh != NONE {
                 let fr = (t * 10.0 + d.phase.floor() as f64).floor() as i64;
@@ -924,26 +1085,50 @@ fn draw_decor(
                 });
             }
         }
-        DecorKind::Prop(k) => draw_prop(p, sheets, Layer::Static, k, foot, tint),
+        DecorKind::Prop(k) => {
+            if prop_model(models, k).is_none() {
+                draw_prop(p, sheets, Layer::Static, k, foot, tint);
+            }
+        }
         DecorKind::Duck | DecorKind::Cloud => {}
     }
 }
 
-/// `drawProp`: `Extra/Props/{name}.png` bottom-centred on the foot.
-fn draw_prop(p: &mut Painter, sheets: &Sheets, layer: Layer, k: PropKind, foot: Vec3, tint: [f32; 4]) {
+/// `drawProp`: `Extra/Props/{name}.png` bottom-centred on the foot, in the prop's 2D presentation (`prop_mode`):
+/// upright billboard (casts a proxy shadow unless in `FLAT_PROPS`), ground decal or crossed quads.
+pub fn draw_prop(p: &mut Painter, sheets: &Sheets, layer: Layer, k: PropKind, foot: Vec3, tint: [f32; 4]) {
+    draw_prop_mode(p, sheets, layer, k, foot, tint, prop_mode(k));
+}
+
+/// `draw_prop` with an explicit presentation (gallery A/B row).
+pub fn draw_prop_mode(
+    p: &mut Painter,
+    sheets: &Sheets,
+    layer: Layer,
+    k: PropKind,
+    mut foot: Vec3,
+    tint: [f32; 4],
+    mode: SpriteMode,
+) {
     let sh = sheets.props.get(k.index()).copied().unwrap_or(NONE);
     if sh == NONE {
         return;
     }
     let (w, h) = k.size();
-    let flavor = if FLAT_PROPS.contains(&k) {
-        Flavor::LitFlat
-    } else {
-        Flavor::Lit
+    let flavor = match mode {
+        SpriteMode::Decal => Flavor::LitFlat,
+        SpriteMode::Crossed => Flavor::Lit,
+        SpriteMode::Upright if FLAT_PROPS.contains(&k) => Flavor::LitFlat,
+        SpriteMode::Upright => Flavor::Lit,
     };
+    if k == PropKind::Lilypads {
+        // floating on the water surface
+        foot.y = foot.y.max(crate::render::consts::WATER_Y);
+    }
     let f = *p.atlas.frame(sh, 0);
     p.frame(layer, flavor, &f, (w / 2) as f32, h as f32, foot, SpriteOpts {
         color: tint,
+        mode,
         ..default()
     });
 }
@@ -989,6 +1174,7 @@ fn draw_units(
     basis: Res<Basis>,
     time: Res<Time<Real>>,
     anims: Res<UnitAnims>,
+    models: Res<ModelLibrary>,
     mut cache: ResMut<UnitSheetCache>,
     mut batches: ResMut<SpriteBatches>,
     mut hits: ResMut<SpriteHits>,
@@ -999,6 +1185,30 @@ fn draw_units(
     if batches.pages == 0 {
         return;
     }
+    // footprint cells of the buildings drawn as models: a leaning billboard next to a model wall would push its top
+    // into the wall, so units near them are pulled towards the camera (PLAN §3.4)
+    let mut walls: HashSet<(i32, i32)> = HashSet::default();
+    for b in mirror.view.buildings.values() {
+        if !models.covers(building_model(b.kind)) {
+            continue;
+        }
+        let d = b.kind.def();
+        let fp = building_foot(b);
+        if !basis.in_view(fp.x, fp.y, d.w as f32 * 64.0 + 64.0) {
+            continue;
+        }
+        for cy in b.cy..b.cy + d.h {
+            for cx in b.cx..b.cx + d.w {
+                walls.insert((cx, cy));
+            }
+        }
+    }
+    let near_wall = |x: f32, y: f32| {
+        !walls.is_empty()
+            && [(-WALL_NEAR, -WALL_NEAR), (WALL_NEAR, -WALL_NEAR), (-WALL_NEAR, WALL_NEAR), (WALL_NEAR, WALL_NEAR)]
+                .iter()
+                .any(|(dx, dy)| walls.contains(&(((x + dx) / TILE).floor() as i32, ((y + dy) / TILE).floor() as i32)))
+    };
     let now = time.elapsed_secs_f64();
     let mut p = Painter {
         batches: &mut batches,
@@ -1028,6 +1238,7 @@ fn draw_units(
         p.sprite(Layer::Dynamic, Flavor::Lit, sh, fr, foot, SpriteOpts {
             flip: u.flags & UF_FLIP != 0,
             color: if hurt { HURT_TINT } else { [1.0; 4] },
+            pull: if near_wall(pos.x, pos.y) { WALL_PULL } else { 0.0 },
             ..default()
         });
         let d = u.kind.def();
@@ -1069,6 +1280,22 @@ fn fire_hash(seed: f32, i: usize) -> (f32, f32) {
     (h1, h2)
 }
 
+/// Model variant of a building (houses have three looks, MODELS bakes one per look; every other kind uses 0).
+#[inline]
+pub fn building_variant(kind: BuildingKind, variant: u8) -> u8 {
+    if kind == BuildingKind::House { variant % 3 } else { 0 }
+}
+
+/// Transform + variant of the model standing on building `b` (front-aligned on the footprint's bottom-centre foot,
+/// exactly as MODELS places it).
+fn building_model_tf(models: &ModelLibrary, map: &Map, b: &BuildingView) -> Option<(Transform, u8)> {
+    let v = building_variant(b.kind, b.variant);
+    let fp = building_foot(b);
+    models
+        .transform(building_model(b.kind), v, foot_world(map, fp.x, fp.y))
+        .map(|tf| (tf, v))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_buildings(
     mirror: Res<Mirror>,
@@ -1078,6 +1305,7 @@ fn draw_buildings(
     fog: Option<Res<FogTexture>>,
     clock: Res<WorldClock>,
     ghost: Res<Ghost>,
+    models: Res<ModelLibrary>,
     mut batches: ResMut<SpriteBatches>,
     mut hits: ResMut<SpriteHits>,
     mut lights: ResMut<LightCandidates>,
@@ -1122,8 +1350,14 @@ fn draw_buildings(
         } else {
             fog.tint(fp.x, fp.y - 20.0)
         };
+        // a 3D model draws the body, the construction and the pick box (MODELS)
+        let covered = models.covers(building_model(b.kind));
         let color = color_of(&mirror, b.faction);
-        let sh = sheets.building(color, b.kind, b.variant);
+        let sh = if covered {
+            NONE
+        } else {
+            sheets.building(color, b.kind, b.variant)
+        };
         let foot = foot_world(map, fp.x, fp.y);
         let prog = if d.work > 0.0 {
             (b.progress / d.work).clamp(0.0, 1.0)
@@ -1154,7 +1388,7 @@ fn draw_buildings(
                 });
             }
         }
-        // fire on damaged buildings
+        // fire on damaged buildings: HDR emissive flipbooks, on the model's roof / wall anchors when it is 3D (§4.7)
         let r = if b.max_hp > 0 {
             b.hp as f32 / b.max_hp as f32
         } else {
@@ -1169,38 +1403,63 @@ fn draw_buildings(
             } else {
                 (FxKind::Fire1, 2)
             };
+            let model_tf = if covered {
+                building_model_tf(&models, map, b)
+            } else {
+                None
+            };
             let fsh = sheets.fx[fx.index()];
-            if fsh != NONE {
-                let fps = atlas.sheet(fsh).fps;
-                for i in 0..n {
-                    let (h1, h2) = fire_hash(seed, i);
-                    let fx_x = fp.x + (h1 - 0.5) * d.w as f32 * TILE * 0.7;
-                    let lift = 24.0 + h2 * d.ay as f32 * 0.45;
-                    let ffoot = foot_world(map, fx_x, fp.y);
+            let fps = if fsh != NONE { atlas.sheet(fsh).fps } else { 0.0 };
+            let g = FLAME_GAIN;
+            let mut centroid = Vec3::ZERO;
+            let mut placed = 0;
+            for i in 0..n {
+                let (h1, h2) = fire_hash(seed, i);
+                let anchor = model_tf.as_ref().and_then(|(tf, variant)| {
+                    let pick = (h1 * 16.0) as u32 + i as u32 * 7;
+                    models.fire_anchor_world(tf, building_model(b.kind), *variant, pick)
+                });
+                let (ffoot, lift, src) = match anchor {
+                    Some(a) => (a, 0.0, a),
+                    None => {
+                        let fx_x = fp.x + (h1 - 0.5) * d.w as f32 * TILE * 0.7;
+                        let lift = 24.0 + h2 * d.ay as f32 * 0.45;
+                        let ff = foot_world(map, fx_x, fp.y);
+                        (ff, lift, ff + basis.up * lift)
+                    }
+                };
+                centroid += src;
+                placed += 1;
+                if fsh != NONE {
                     p.sprite(
                         Layer::Dynamic,
-                        Flavor::Overlay,
+                        Flavor::Emissive,
                         fsh,
                         (t * fps as f64 + (i * 3) as f64).floor() as i64,
                         ffoot,
                         SpriteOpts {
-                            scale: 1.4,
+                            scale: if anchor.is_some() { 1.2 } else { 1.4 },
                             lift,
                             fold: false,
                             pull: 0.15,
-                            color: [tint[0] * 1.3, tint[1] * 1.3, tint[2] * 1.3, 1.0],
+                            color: [tint[0] * g, tint[1] * g, tint[2] * g, 1.0],
                             ..default()
                         },
                     );
                 }
             }
-            lights.push(LightSrc {
-                pos: foot + basis.up * (d.ay as f32 * 0.4),
-                r: 240.0,
-                power: 1.2,
-                seed: seed * 3.0,
-                flick: 0.5,
-            });
+            if placed > 0 {
+                lights.push(LightSrc {
+                    shadow: true,
+                    ..LightSrc::warm(
+                        centroid / placed as f32,
+                        120.0 + 30.0 * d.w as f32,
+                        1.2,
+                        seed * 3.0,
+                        0.5,
+                    )
+                });
+            }
         }
         if b.done && b.kind != BuildingKind::Wall {
             let rr = if b.kind == BuildingKind::Castle {
@@ -1210,13 +1469,18 @@ fn draw_buildings(
             } else {
                 200.0
             };
-            lights.push(LightSrc {
-                pos: foot + basis.up * (d.ay as f32 * 0.32),
-                r: rr,
-                power: 1.0,
-                seed: id.0.index as f32,
-                flick: 0.12,
-            });
+            // window light: just in front of the model facade, or on the billboard. In front of a model the pool's
+            // hot centre falls exactly where units gather at the door (spawn point): at full power their sprites
+            // came out brighter at night than at noon (cream hair), so the model's light is gentler.
+            let (pos, power) = if covered {
+                (foot + basis.toward * 0.2, 0.6)
+            } else {
+                (foot + basis.up * (d.ay as f32 * 0.32), 1.0)
+            };
+            lights.push(LightSrc::warm(pos, rr, power, id.0.index as f32, 0.12));
+        }
+        if covered {
+            continue;
         }
         // pick box: x0-4..x1+4, top = wide ? y - ay*0.85 : y0 - 6, bottom y1
         let top = if d.w > 1 {
@@ -1305,6 +1569,7 @@ fn draw_misc(
     mut sheep_anims: ResMut<SheepAnims>,
     mut batches: ResMut<SpriteBatches>,
     mut hits: ResMut<SpriteHits>,
+    models: Res<ModelLibrary>,
 ) {
     let Some(map) = drawable(&mirror, &atlas, &basis) else {
         return;
@@ -1401,6 +1666,15 @@ fn draw_misc(
     // ---- pickups ----
     for pk in &mirror.view.pickups {
         if !basis.in_view(pk.x, pk.y, 80.0) || !fog.knows(pk.x, pk.y) {
+            continue;
+        }
+        // a 3D pickup / chest model draws itself and its pick box (MODELS)
+        let model = if pk.chest {
+            ModelKind::Chest
+        } else {
+            ModelKind::Pickup(PickupModel::from_res(pk.res))
+        };
+        if models.covers(model) {
             continue;
         }
         let tint = fog.tint(pk.x, pk.y);
@@ -1501,8 +1775,125 @@ fn draw_misc(
     // ---- props from events (opened chests) ----
     for &(k, x, y) in &props.list {
         if basis.in_view(x, y, 80.0) && fog.knows(x, y) {
+            if prop_model(&models, k).is_some() {
+                continue;
+            }
             let foot = foot_world(map, x, y);
             draw_prop(&mut p, &sheets, Layer::Dynamic, k, foot, fog.tint(x, y));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gallery (`--gallery`, dev only): row 6 of the MODELS stage (PLAN §4.8)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The 2D vegetation / flat kinds of the user's list, shown in their presentation mode next to the old billboard.
+pub const GALLERY_2D: [PropKind; 13] = [
+    PropKind::Puddle,
+    PropKind::Pebbles,
+    PropKind::Lilypads,
+    PropKind::Clover,
+    PropKind::Flowers,
+    PropKind::FlowersRed,
+    PropKind::FlowersBlue,
+    PropKind::FlowersWhite,
+    PropKind::Grass,
+    PropKind::TallGrass,
+    PropKind::Ferns,
+    PropKind::Reeds,
+    PropKind::Mushrooms,
+];
+/// Column pitch (cells) of one kind (mode + upright pair) and the offset of the upright copy.
+pub const GALLERY_ROW6_DX: f32 = 2.9;
+const GALLERY_PAIR_DX: f32 = 1.25;
+
+/// Gallery row 6: each 2D kind in its presentation mode (left) next to the old upright billboard (right), on the
+/// MODELS stage south of the model rows (`GalleryStage::row6`).
+fn draw_gallery_2d(
+    dev: Res<crate::dev::DevArgs>,
+    stage: Res<crate::render::models::gallery::GalleryStage>,
+    mirror: Res<Mirror>,
+    atlas: Res<SpriteAtlas>,
+    sheets: Res<Sheets>,
+    basis: Res<Basis>,
+    mut batches: ResMut<SpriteBatches>,
+) {
+    if !dev.gallery || !stage.spawned || !sheets.ready || batches.pages == 0 {
+        return;
+    }
+    if drawable(&mirror, &atlas, &basis).is_none() {
+        return;
+    }
+    let r = stage.rect;
+    // foot line one cell into the free band (the tallest kind is < 1 cell high), kept on the stage
+    let fy = ((stage.row6.y as f32 + 1.0).min(r.max.y as f32 - 0.4)) * TILE;
+    let x0 = r.min.x as f32 + 1.4;
+    let mut p = Painter {
+        batches: &mut batches,
+        basis: &basis,
+        atlas: &atlas,
+    };
+    for (i, &k) in GALLERY_2D.iter().enumerate() {
+        let x = (x0 + i as f32 * GALLERY_ROW6_DX) * TILE;
+        if !basis.in_view(x, fy, 128.0) {
+            continue;
+        }
+        let a = Vec3::new(x * PX, stage.ground_y, fy * PX);
+        let b = Vec3::new((x + GALLERY_PAIR_DX * TILE) * PX, stage.ground_y, fy * PX);
+        draw_prop_mode(&mut p, &sheets, Layer::Dynamic, k, a, [1.0; 4], prop_mode(k));
+        draw_prop_mode(&mut p, &sheets, Layer::Dynamic, k, b, [1.0; 4], SpriteMode::Upright);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_modes_follow_the_user_list() {
+        for k in [PropKind::Puddle, PropKind::Pebbles, PropKind::Lilypads, PropKind::Clover, PropKind::FlowersRed] {
+            assert_eq!(prop_mode(k), SpriteMode::Decal, "{k:?}");
+        }
+        for k in [PropKind::Grass, PropKind::TallGrass, PropKind::Ferns, PropKind::Reeds, PropKind::Mushrooms] {
+            assert_eq!(prop_mode(k), SpriteMode::Crossed, "{k:?}");
+        }
+        // pumpkins have no GLB and stay upright; 3D props fall back to upright billboards
+        for k in [PropKind::Pumpkins, PropKind::Deadtree, PropKind::Barrel, PropKind::Campfire] {
+            assert_eq!(prop_mode(k), SpriteMode::Upright, "{k:?}");
+        }
+        assert!(GALLERY_2D.iter().all(|&k| prop_mode(k) != SpriteMode::Upright));
+    }
+
+    #[test]
+    fn node_models_by_stage() {
+        let n = |kind, big| NodeInfo {
+            kind,
+            big,
+            x: 0.0,
+            y: 0.0,
+            ex: 0.0,
+            ey: 0.0,
+            variant: 2,
+            phase: 0.0,
+        };
+        assert_eq!(node_model(&n(NodeKind::Tree, false), 50.0), None);
+        assert_eq!(node_model(&n(NodeKind::Tree, false), 0.0), Some(ModelKind::Stump(3)));
+        assert_eq!(node_model(&n(NodeKind::Gold, false), 240.0), Some(ModelKind::GoldStage(6)));
+        assert_eq!(node_model(&n(NodeKind::Gold, false), 1.0), Some(ModelKind::GoldStage(1)));
+        assert_eq!(node_model(&n(NodeKind::Gold, true), 1.0), Some(ModelKind::GoldBig));
+        assert_eq!(node_model(&n(NodeKind::Stone, false), 200.0), Some(ModelKind::Stone(3)));
+        assert_eq!(node_model(&n(NodeKind::Stone, true), 1.0), Some(ModelKind::StoneBig));
+        assert_eq!(building_model(BuildingKind::Wall), ModelKind::Wall);
+        assert_eq!(building_variant(BuildingKind::House, 5), 2);
+        assert_eq!(building_variant(BuildingKind::Castle, 2), 0);
+    }
+
+    #[test]
+    fn uncovered_library_keeps_every_sprite() {
+        let lib = ModelLibrary::default();
+        assert!(prop_model(&lib, PropKind::Barrel).is_none());
+        assert!(prop_model(&lib, PropKind::ChestOpen).is_none());
+        assert_eq!(coverage_sig(&lib), coverage_sig(&ModelLibrary::default()));
     }
 }

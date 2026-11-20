@@ -1,11 +1,14 @@
 // OWNER: C1 (terrain) — shore foam: `Water Foam.png` frames as a texture array, frame = floor(t * fps) mod 16 for
-// every quad (synchronised surf, spec 09 §4.2), lit, fog of war, alpha-blended over the sea.
+// every quad (synchronised surf, spec 09 §4.2), lit + HD-2D fill (open zone, docs/hd2d/PLAN.md §3.9), fog of war,
+// alpha-blended over the sea.
 
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
+    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
     mesh_view_bindings::globals,
 };
+import ts_client::render::shaders::hd2d::{Hd2dLight, hd2d_fill};
 
 @if(PREPASS_PIPELINE)
 import bevy_pbr::{
@@ -18,9 +21,11 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 };
 
+// Field order = `FoamExt`'s `#[uniform(100)]` fields; the HD-2D block is the last member.
 struct FoamParams {
     map_size: vec4<f32>,
     fog_color: vec4<f32>,
+    hd2d: Hd2dLight,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> params: FoamParams;
@@ -70,7 +75,13 @@ fn fragment(
 @if(PREPASS_PIPELINE) {
     out = deferred_output(in, pbr_input);
 } @else {
-    out.color = apply_pbr_lighting(pbr_input);
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+        out.color = apply_pbr_lighting(pbr_input);
+        let fill = hd2d_fill(params.hd2d, 1.0, vec3<f32>(0.0, 1.0, 0.0)) * pbr_input.diffuse_occlusion;
+        out.color = vec4<f32>(out.color.rgb + pbr_input.material.base_color.rgb * fill, out.color.a);
+    } else {
+        out.color = pbr_input.material.base_color;
+    }
     // distance fog (and in-shader tonemapping) first: unexplored ground stays very dark, without haze on it
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     out.color = vec4<f32>(fog_of_war(out.color.rgb, fog_s), out.color.a);

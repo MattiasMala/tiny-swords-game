@@ -401,7 +401,11 @@ impl Plugin for ControlPlugin {
                 Update,
                 ControlSet
                     .after(crate::link::LinkSet)
-                    .after(crate::ui::UiSet),
+                    .after(crate::ui::UiSet)
+                    // picking reads `SpriteHits` and `ModelObbs` of the previous frame: both must still be whole
+                    // (they are cleared in `SpriteSystems::Prepare` / `Draw`), and they match `ViewInfo`, which is
+                    // also last frame's camera (PostUpdate)
+                    .before(crate::render::sprites::SpriteSystems::Prepare),
             )
             .add_systems(
                 PostUpdate,
@@ -421,6 +425,7 @@ impl Plugin for ControlPlugin {
                         frame::dev_inputs,
                         frame::sync_ghost,
                         draw::draw_world,
+                        draw::pick_probe,
                         draw::drag_box,
                     )
                         .chain()

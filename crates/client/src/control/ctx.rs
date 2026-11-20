@@ -3,6 +3,7 @@
 //! feedback (markers, sounds, toasts of local refusals) stays client-side (05 §17.4).
 
 use super::pick::{entity_pos, entity_valid, knows, pick, pick_hits};
+use crate::render::models::ModelObbs;
 use crate::render::sprites::SpriteHits;
 use super::scene::{SceneIndex, building_cells};
 use super::view::ViewInfo;
@@ -177,15 +178,29 @@ pub struct Ctx<'w> {
     pub lobby: Res<'w, LobbyState>,
     pub time: Res<'w, Time<Real>>,
     pub hits: Res<'w, SpriteHits>,
+    /// boxes of the 3D models drawn last frame (picking gate, PLAN §6.6 C1)
+    pub obbs: Res<'w, ModelObbs>,
 }
 
 impl Ctx<'_> {
-    /// `pick()` at a window point: the sprite renderer's hit boxes (exact billboards) when it published any this
-    /// frame, else the projected spec hitboxes.
+    /// `pick()` at a window point: the renderer's hit boxes (exact billboards / projected model boxes) when it
+    /// published any this frame, else the projected spec hitboxes. Hits on 3D models must be confirmed by the
+    /// cursor ray against their oriented boxes (a yawed model's empty rect corners fall through).
     pub fn pick_at(&self, s: Vec2, g: Option<Vec2>) -> Option<EntityRef> {
-        match pick_hits(&self.hits, &self.mirror, &self.scene, s) {
+        let ray = if self.obbs.list.is_empty() {
+            None
+        } else {
+            self.view.ray(s)
+        };
+        // the ground point is only needed by the footprint rule of the model gate
+        let g = match (g, ray) {
+            (Some(g), _) => Some(g),
+            (None, Some(r)) => super::view::ground_hit(self.mirror.map(), r),
+            (None, None) => None,
+        };
+        match pick_hits(&self.hits, &self.mirror, &self.scene, &self.obbs, ray, g, s) {
             Some(r) => r,
-            None => pick(&self.mirror, &self.scene, &self.view, s, g),
+            None => pick(&self.mirror, &self.scene, &self.view, &self.obbs, s, g),
         }
     }
 
@@ -211,7 +226,7 @@ impl Ctx<'_> {
             .filter(move |u| Some(u.faction) == me)
     }
 
-    fn own_castle(&self) -> Option<&BuildingView> {
+    pub fn own_castle(&self) -> Option<&BuildingView> {
         let me = self.me()?;
         self.mirror
             .view

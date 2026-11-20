@@ -4,7 +4,16 @@
 <meta charset="utf-8">
 <title>Tiny Swords — La Guerra dei Cinque Regni</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- OWNER: C4 (web/**). Built by build-web.ps1 / build-web.sh into ./pkg (wasm-bindgen --target web), served by ts-server. -->
+<!-- no favicon: an empty icon keeps the browser from requesting /favicon.ico (a 404 in the console) -->
+<link rel="icon" href="data:,">
+<!-- OWNER: C4 / HD-2D module BUILD (web/**). Two builds by build-web.ps1 / build-web.sh (wasm-bindgen --target web):
+     ./pkg-webgpu (render tier Full) and ./pkg-webgl2 (tier Compat), served by ts-server (docs/hd2d/PLAN.md §2.1).
+     Selection: WebGPU when navigator.gpu gives a hardware adapter, else WebGL2 (a software-only WebGPU adapter is used
+     only without WebGL2). ?gl=1 forces WebGL2, ?gpu=1 forces WebGPU.
+     If the WebGPU build fails before its first frame (panic, renderer error, or no frame within 20 s of visible time)
+     or reports a renderer error outside a match, the page reloads once with ?gl=1 (sessionStorage ts_gl remembers it
+     for the tab). After the first frame a crash shows the Italian error message (a match may be running); a WebGPU
+     renderer error then also sets ts_gl, so the reload the message asks for starts the WebGL2 build. -->
 <style>
   html, body { margin: 0; width: 100%; height: 100%; background: #47aba9; overflow: hidden; }
   canvas#game { display: block; width: 100%; height: 100%; outline: none; }
@@ -60,7 +69,11 @@
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('mousedown', () => canvas.focus());
 
+  // boot-screen dismissal poll (start()); stopped by fail() so it cannot hide the error message afterwards
+  let ready = 0;
+
   function fail(text) {
+    clearInterval(ready);
     boot.classList.remove('done');
     boot.querySelector('.bar').style.display = 'none';
     msg.className = 'err';
@@ -99,25 +112,129 @@
     return new Response(new Blob(chunks), { headers: { 'Content-Type': 'application/wasm' } });
   }
 
+  // ---- backend selection (WebGPU build or WebGL2 build) ----
+  const query = new URLSearchParams(location.search);
+  let store = null;
+  try { store = window.sessionStorage; } catch (_) { store = null; }
+  const remembered = (k) => { try { return store && store.getItem(k); } catch (_) { return null; } };
+  // which build runs ('webgpu' | 'webgl2'), whether it rendered its first frames, whether we are already leaving
+  let backend = null;
+  let firstFrame = false;
+  let leaving = false;
+  let watchdog = 0;
+
+  // navigator.gpu.requestAdapter(), bounded (some browsers never settle it when the GPU is blocklisted; a cold GPU
+  // process can take a few seconds): 'hw' = a real adapter, 'soft' = only a software fallback adapter (SwiftShader),
+  // null = none. `gpuNote` says why, for the console log.
+  let gpuNote = 'not asked';
+  async function webGPUAdapter() {
+    if (!navigator.gpu) { gpuNote = 'no navigator.gpu'; return null; }
+    try {
+      const t0 = performance.now();
+      const adapter = await Promise.race([
+        navigator.gpu.requestAdapter(),
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 5000)),
+      ]);
+      const ms = Math.round(performance.now() - t0);
+      if (adapter === 'timeout') { gpuNote = 'requestAdapter timeout'; return null; }
+      if (!adapter) { gpuNote = `no adapter (${ms} ms)`; return null; }
+      const soft = !!((adapter.info && adapter.info.isFallbackAdapter) || adapter.isFallbackAdapter);
+      gpuNote = `${soft ? 'software' : 'hardware'} adapter (${ms} ms)`;
+      return soft ? 'soft' : 'hw';
+    } catch (e) {
+      gpuNote = `requestAdapter error: ${e}`;
+      return null;
+    }
+  }
+
+  async function chooseBackend() {
+    if (query.has('gpu')) { gpuNote = 'forced by ?gpu=1'; return 'webgpu'; }
+    const forceGl = query.has('gl') || remembered('ts_gl') === '1';
+    if (forceGl) gpuNote = 'skipped (?gl=1 or an earlier fallback in this tab)';
+    const gpu = forceGl ? null : await webGPUAdapter();
+    if (gpu === 'hw') return 'webgpu';
+    // a software WebGPU adapter is far slower than WebGL2, which usually still runs on the GPU
+    if (hasWebGL2()) return 'webgl2';
+    if (gpu === 'soft') return 'webgpu';
+    // ?gl=1 on a browser without WebGL2 but with WebGPU: still playable
+    if (forceGl && (await webGPUAdapter())) return 'webgpu';
+    return null;
+  }
+
+  // WebGPU build failed before it could be used: reload once with the WebGL2 build. False when not allowed (WebGL2
+  // build, ?gl=1 already in the URL, or already reloading), the caller then shows the error message.
+  function fallBackToWebGL2(reason) {
+    if (leaving) return true;
+    if (backend !== 'webgpu' || query.has('gl')) return false;
+    leaving = true;
+    clearInterval(watchdog);
+    console.warn(`[tiny-swords] WebGPU build unusable (${reason}): reloading with the WebGL2 build`);
+    try { if (store) store.setItem('ts_gl', '1'); } catch (_) { /* private mode: ?gl=1 alone is the guard */ }
+    const p = new URLSearchParams(location.search);
+    p.delete('gpu');
+    p.set('gl', '1');
+    location.replace(`${location.pathname}?${p}${location.hash}`);
+    return true;
+  }
+
+  // called by the Rust side (render::tier) once two frames have been rendered
+  window.tsFirstFrame = () => {
+    if (firstFrame) return;
+    firstFrame = true;
+    clearInterval(watchdog);
+    console.info(`[tiny-swords] first frame (${backend})`);
+  };
+  // called by the Rust side when the renderer stopped on a wgpu error; mayFallBack = no match is running
+  window.tsRenderError = (text, mayFallBack) => {
+    console.error(`[tiny-swords] render error (${backend}): ${text}`);
+    if ((mayFallBack || !firstFrame) && fallBackToWebGL2(`render error: ${text}`)) return;
+    // during a match: no automatic reload, but the reload the message asks for uses the WebGL2 build (a WebGPU
+    // renderer error would most likely repeat)
+    if (backend === 'webgpu') {
+      try { if (store) store.setItem('ts_gl', '1'); } catch (_) { /* private mode */ }
+    }
+    fail('Il gioco si è fermato per un errore. Ricarica la pagina (la partita in rete riprende da dove eri).');
+  };
+
+  // WebGPU build: fall back when no frame arrives within 20 s of visible time (a hidden tab renders nothing, so
+  // switching tabs during the start must not count as a failure)
+  function armWatchdog() {
+    let visibleMs = 0;
+    let last = performance.now();
+    watchdog = setInterval(() => {
+      const now = performance.now();
+      if (!document.hidden) visibleMs += Math.min(now - last, 2000);
+      last = now;
+      if (firstFrame) clearInterval(watchdog);
+      else if (visibleMs >= 20000) fallBackToWebGL2('no frame within 20 s');
+    }, 500);
+  }
+
   async function start() {
-    if (!hasWebGL2()) {
+    backend = await chooseBackend();
+    if (!backend) {
       fail('Questo browser non supporta WebGL2, che serve al gioco. Prova con un browser aggiornato (Chrome, Edge, Firefox o Safari) e con l\'accelerazione hardware attiva.');
       return;
     }
+    const pkg = backend === 'webgpu' ? './pkg-webgpu' : './pkg-webgl2';
+    window.tsBackend = backend;
+    console.info(`[tiny-swords] backend: ${backend} (${pkg}); WebGPU: ${gpuNote}`);
     let init;
     try {
-      ({ default: init } = await import('./pkg/ts_client.js'));
+      ({ default: init } = await import(`${pkg}/ts_client.js`));
     } catch (e) {
       console.error(e);
+      if (fallBackToWebGL2('missing build')) return;
       fail('Impossibile caricare il gioco: manca la build web (esegui build-web.ps1 o build-web.sh).');
       return;
     }
     try {
-      const wasm = await fetchWasm('./pkg/ts_client_bg.wasm');
+      const wasm = await fetchWasm(`${pkg}/ts_client_bg.wasm`);
       msg.textContent = 'Avvio…';
+      if (backend === 'webgpu') armWatchdog();
       const started = init({ module_or_path: wasm });
       // the app is running once Bevy has sized the canvas (winit then owns the event loop)
-      const ready = setInterval(() => {
+      ready = setInterval(() => {
         if (canvas.width > 0 && canvas.height > 0 && canvas.width !== 300) {
           clearInterval(ready);
           boot.classList.add('done');
@@ -133,15 +250,25 @@
         return;
       }
       console.error(e);
+      if (!firstFrame && fallBackToWebGL2(`init failed: ${e}`)) return;
       fail(`Impossibile avviare il gioco: ${e && e.message ? e.message : e}`);
     }
   }
-  // a panic aborts the wasm instance (RuntimeError: unreachable): say so instead of leaving a frozen canvas
+  // a panic aborts the wasm instance (RuntimeError: unreachable): before the first frame of the WebGPU build reload
+  // with WebGL2, otherwise say so instead of leaving a frozen canvas
   window.addEventListener('error', (ev) => {
     const t = String((ev && (ev.error || ev.message)) || '');
     if (t.includes('Using exceptions for control flow')) return;
     if (/RuntimeError|unreachable/.test(t)) {
+      if (!firstFrame && fallBackToWebGL2(t)) return;
       fail('Il gioco si è fermato per un errore. Ricarica la pagina (la partita in rete riprende da dove eri).');
+    }
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const t = String((ev && ev.reason) || '');
+    if (t.includes('Using exceptions for control flow')) return;
+    if (backend === 'webgpu' && !firstFrame && /RuntimeError|unreachable|GPU|adapter|device/i.test(t)) {
+      fallBackToWebGL2(t);
     }
   });
   start();

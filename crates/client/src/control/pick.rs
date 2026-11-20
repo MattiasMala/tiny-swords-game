@@ -5,10 +5,19 @@
 //! sim `y`) wins, within the other classes the first in list order. Fog gating per 05 §12.2 (the mirror only
 //! contains enemy units / sheep that are visible now; buildings in it are known; points/nodes/trees need the cell
 //! explored).
+//!
+//! 3D models (HD-2D, docs/hd2d/PLAN.md §6.6 C1): kinds drawn as GLB models publish oriented boxes in
+//! [`ModelObbs`]. A hit (renderer rect or fallback rect) on such a target only counts when the cursor ray meets one
+//! of its boxes, or (buildings and capture points) when the ground under the cursor lies on its footprint: the
+//! cells are the gameplay object even where a narrow model leaves them bare. Otherwise the hit is dropped and the
+//! next best one wins, so the empty corners of a yawed model's screen rect select what is behind it. Targets with
+//! no box this frame (sprites, fail-soft kinds) keep the plain rect test.
 
 use super::scene::SceneIndex;
 use super::view::ViewInfo;
 use crate::mirror::Mirror;
+use crate::render::models::ModelObbs;
+use crate::render::sprites::HitTarget;
 use bevy::prelude::*;
 use ts_sim::TILE;
 use ts_sim::cmd::EntityRef;
@@ -98,17 +107,69 @@ fn project_at_h(view: &ViewInfo, x: f32, y: f32, h: f32, lift: f32) -> Option<Ve
     view.project(Vec3::new(x / TILE, h + lift / TILE, y / TILE))
 }
 
+/// Model gate of one target: `None` when it has no model box this frame (the rect test decides alone), else whether
+/// the cursor ray enters one of its boxes. Without a ray (no camera) nothing is gated.
+pub fn obb_gate(obbs: &ModelObbs, t: HitTarget, ray: Option<Ray3d>) -> Option<bool> {
+    let ray = ray?;
+    let mut boxed = false;
+    for (ht, b) in &obbs.list {
+        if *ht != t {
+            continue;
+        }
+        if b.ray(ray.origin, *ray.direction).is_some() {
+            return Some(true);
+        }
+        boxed = true;
+    }
+    boxed.then_some(false)
+}
+
+/// Footprint (sim px) of a building or capture point; `None` for the other targets.
+fn footprint_of(mirror: &Mirror, scene: &SceneIndex, t: HitTarget) -> Option<Rect> {
+    match t {
+        HitTarget::Building(id) => mirror.view.buildings.get(&id).map(|b| {
+            let d = b.kind.def();
+            Rect::new(
+                b.cx as f32 * TILE,
+                b.cy as f32 * TILE,
+                (b.cx + d.w) as f32 * TILE,
+                (b.cy + d.h) as f32 * TILE,
+            )
+        }),
+        HitTarget::Point(p) => scene.points.get(p.0 as usize).map(|p| p.rect),
+        _ => None,
+    }
+}
+
+/// Model gate plus the footprint rule: `None` = no model (the rect decides), `Some(ok)` = the model decides.
+fn model_ok(
+    mirror: &Mirror,
+    scene: &SceneIndex,
+    obbs: &ModelObbs,
+    t: HitTarget,
+    ray: Option<Ray3d>,
+    g: Option<Vec2>,
+) -> Option<bool> {
+    let hit = obb_gate(obbs, t, ray)?;
+    Some(hit || g.is_some_and(|g| footprint_of(mirror, scene, t).is_some_and(|r| r.contains(g))))
+}
+
 /// Picks the entity under the window point `s`. `g` = ground point under it (sim px) for the cheap prefilter.
+/// Fallback when the renderer published no hit boxes; kinds drawn as models are tested against their
+/// [`ModelObbs`] boxes instead of the sprite rect.
 pub fn pick(
     mirror: &Mirror,
     scene: &SceneIndex,
     view: &ViewInfo,
+    obbs: &ModelObbs,
     s: Vec2,
     g: Option<Vec2>,
 ) -> Option<EntityRef> {
     if !view.ok || !mirror.active {
         return None;
     }
+    let ray = if obbs.list.is_empty() { None } else { view.ray(s) };
+    let model = |t: HitTarget| model_ok(mirror, scene, obbs, t, ray, g);
     let map = mirror.map();
     let me = mirror.you;
     // objects south of the cursor stand up and can cover it; objects far away cannot
@@ -162,9 +223,11 @@ pub fn pick(
             y0 - 6.0
         };
         let lift = (by - top).max(0.0);
-        if let Some(r) = footprint_rect(view, map, Rect::new(x0 - 4.0, y0, x1 + 4.0, y1), by, lift)
-            && r.contains(s)
-            && best.is_none_or(|(yy, _)| by > yy)
+        let inside = model(HitTarget::Building(b.id)).unwrap_or_else(|| {
+            footprint_rect(view, map, Rect::new(x0 - 4.0, y0, x1 + 4.0, y1), by, lift)
+                .is_some_and(|r| r.contains(s))
+        });
+        if inside && best.is_none_or(|(yy, _)| by > yy)
         {
             best = Some((by, EntityRef::Building(b.id)));
         }
@@ -179,9 +242,10 @@ pub fn pick(
         }
         let lift = p.kind.def().ay as f32 * 0.85;
         let r = Rect::new(p.rect.min.x - 4.0, p.rect.min.y, p.rect.max.x + 4.0, p.rect.max.y);
-        if let Some(sr) = footprint_rect(view, map, r, p.pos.y, lift)
-            && sr.contains(s)
-        {
+        let inside = model(HitTarget::Point(ts_sim::slab::PointId(i as u32))).unwrap_or_else(|| {
+            footprint_rect(view, map, r, p.pos.y, lift).is_some_and(|sr| sr.contains(s))
+        });
+        if inside {
             return Some(EntityRef::Point(ts_sim::slab::PointId(i as u32)));
         }
     }
@@ -206,9 +270,10 @@ pub fn pick(
             if !knows(mirror, n.pos.x, n.pos.y) {
                 continue;
             }
-            if let Some(sr) = billboard_rect(view, map, n.pos.x, n.pos.y, r, r, r)
-                && sr.contains(s)
-            {
+            let inside = model(HitTarget::Node(NodeId(i as u32))).unwrap_or_else(|| {
+                billboard_rect(view, map, n.pos.x, n.pos.y, r, r, r).is_some_and(|sr| sr.contains(s))
+            });
+            if inside {
                 return Some(EntityRef::Node(NodeId(i as u32)));
             }
         }
@@ -273,11 +338,16 @@ pub fn entity_valid(mirror: &Mirror, scene: &SceneIndex, e: EntityRef) -> bool {
 /// spec hitboxes). `None` when the renderer published nothing this frame (caller falls back to [`pick`]).
 /// Class order: lowest `priority` wins (pickups are not selectable); within units, buildings and trees the
 /// front-most (largest sim `y`) wins, within the other classes the first in list order. Fog gating is applied
-/// again here so a stale hit can never select something unknown.
+/// again here so a stale hit can never select something unknown. Hits on 3D models must also pass the model gate
+/// (`ray` = cursor ray, `g` = ground under the cursor in sim px): a rect hit whose ray misses the model's boxes is
+/// dropped and the next best hit wins.
 pub fn pick_hits(
     hits: &crate::render::sprites::SpriteHits,
     mirror: &Mirror,
     scene: &SceneIndex,
+    obbs: &ModelObbs,
+    ray: Option<Ray3d>,
+    g: Option<Vec2>,
     s: Vec2,
 ) -> Option<Option<EntityRef>> {
     use crate::render::sprites::prio;
@@ -287,6 +357,9 @@ pub fn pick_hits(
     let mut best: Option<(u16, f32, EntityRef)> = None;
     for h in &hits.hits {
         if h.priority > prio::TREE || !h.screen_rect.contains(s) {
+            continue;
+        }
+        if model_ok(mirror, scene, obbs, h.target, ray, g) == Some(false) {
             continue;
         }
         let Some(e) = h.target.entity_ref() else {
@@ -338,5 +411,194 @@ fn n_index(e: EntityRef) -> usize {
     match e {
         EntityRef::Node(n) => n.0 as usize,
         _ => usize::MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::models::Obb;
+    use crate::render::sprites::{SpriteHit, SpriteHits, prio};
+    use ts_sim::defs::{Act, AnimKind, BuildingKind, Dir5};
+    use ts_sim::slab::{BuildingId, Key, UnitId};
+    use ts_sim::snapshot_types::{BuildingView, UnitView};
+
+    const BID: BuildingId = BuildingId(Key { index: 1, generation: 0 });
+    const UID: UnitId = UnitId(Key { index: 2, generation: 0 });
+
+    /// A House at cells (10, 10)..(12, 11) (sim px 640..768 × 640..704), a tree just north of it, a unit in front.
+    fn world(with_unit: bool) -> (Mirror, SceneIndex) {
+        let mut m = Mirror::default();
+        m.view.buildings.insert(
+            BID,
+            BuildingView {
+                id: BID,
+                kind: BuildingKind::House,
+                faction: 0,
+                cx: 10,
+                cy: 10,
+                variant: 0,
+                hp: 320,
+                max_hp: 320,
+                done: true,
+                progress: 0.0,
+                queue: Vec::new(),
+                train_speed: 1.0,
+                rally: None,
+                sheltered: 0,
+            },
+        );
+        if with_unit {
+            m.view.units.insert(
+                UID,
+                UnitView {
+                    id: UID,
+                    kind: UnitKind::Warrior,
+                    faction: 0,
+                    x: 704.0,
+                    y: 720.0,
+                    hp: 10,
+                    max_hp: 10,
+                    anim: AnimKind::Idle,
+                    dir: Dir5::Down,
+                    anim_t: 0.0,
+                    flags: 0,
+                    carry: None,
+                    tool: None,
+                    act: Act::Idle,
+                    job: None,
+                    faith: 0,
+                },
+            );
+        }
+        m.view.node_amounts = vec![100.0];
+        let mut scene = SceneIndex::default();
+        scene.nodes = vec![super::super::scene::NodeInfo {
+            kind: NodeKind::Tree,
+            big: false,
+            pos: Vec2::new(700.0, 600.0),
+        }];
+        (m, scene)
+    }
+
+    fn hit(target: HitTarget, priority: u8, foot: Vec2) -> SpriteHit {
+        SpriteHit {
+            target,
+            screen_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            depth: 10.0,
+            priority,
+            anchor: Vec2::ZERO,
+            foot,
+        }
+    }
+
+    /// The House model: 2.2 × 1.4 × 1.2 world units, yawed −35°, front-aligned on the footprint's south edge.
+    fn house_obbs() -> ModelObbs {
+        ModelObbs {
+            list: vec![(
+                HitTarget::Building(BID),
+                Obb {
+                    center: Vec3::new(11.0, 0.7, 10.4),
+                    half: Vec3::new(1.1, 0.7, 0.6),
+                    rot: Quat::from_rotation_y(-35f32.to_radians()),
+                },
+            )],
+        }
+    }
+
+    /// Camera-like ray (pitch 45°, looking north) through the world point `p`.
+    fn ray_to(p: Vec3) -> Ray3d {
+        let dir = Dir3::new(Vec3::new(0.0, -1.0, -1.0)).unwrap();
+        Ray3d::new(p - *dir * 20.0, dir)
+    }
+
+    fn hits(with_unit: bool) -> SpriteHits {
+        let mut h = SpriteHits::default();
+        h.hits.push(hit(HitTarget::Node(NodeId(0)), prio::TREE, Vec2::new(700.0, 600.0)));
+        h.hits.push(hit(HitTarget::Building(BID), prio::BUILDING, Vec2::new(704.0, 700.0)));
+        if with_unit {
+            h.hits.push(hit(HitTarget::Unit(UID), prio::UNIT, Vec2::new(704.0, 720.0)));
+        }
+        h
+    }
+
+    #[test]
+    fn obb_gate_rules() {
+        let obbs = house_obbs();
+        let through = ray_to(Vec3::new(11.0, 0.7, 10.4));
+        // no box for the target, or no ray: the rect decides
+        assert_eq!(obb_gate(&obbs, HitTarget::Node(NodeId(0)), Some(through)), None);
+        assert_eq!(obb_gate(&obbs, HitTarget::Building(BID), None), None);
+        assert_eq!(obb_gate(&ModelObbs::default(), HitTarget::Building(BID), Some(through)), None);
+        // through the model / far beside it
+        assert_eq!(obb_gate(&obbs, HitTarget::Building(BID), Some(through)), Some(true));
+        let beside = ray_to(Vec3::new(14.0, 0.0, 10.5));
+        assert_eq!(obb_gate(&obbs, HitTarget::Building(BID), Some(beside)), Some(false));
+        // a second box of the same target (construction pair) is enough
+        let mut two = house_obbs();
+        two.list.push((
+            HitTarget::Building(BID),
+            Obb { center: Vec3::new(14.0, 0.5, 10.5), half: Vec3::splat(0.5), rot: Quat::IDENTITY },
+        ));
+        assert_eq!(obb_gate(&two, HitTarget::Building(BID), Some(beside)), Some(true));
+    }
+
+    #[test]
+    fn model_click_selects_it() {
+        let (m, scene) = world(false);
+        let ray = ray_to(Vec3::new(11.0, 0.7, 10.4));
+        let g = ground_point(ray);
+        let r = pick_hits(&hits(false), &m, &scene, &house_obbs(), Some(ray), Some(g), Vec2::splat(50.0));
+        assert_eq!(r, Some(Some(EntityRef::Building(BID))));
+    }
+
+    #[test]
+    fn unit_in_front_of_a_building_wins() {
+        let (m, scene) = world(true);
+        let ray = ray_to(Vec3::new(11.0, 0.7, 10.4));
+        let g = ground_point(ray);
+        let r = pick_hits(&hits(true), &m, &scene, &house_obbs(), Some(ray), Some(g), Vec2::splat(50.0));
+        assert_eq!(r, Some(Some(EntityRef::Unit(UID))));
+    }
+
+    #[test]
+    fn empty_corner_of_a_yawed_model_falls_through() {
+        let (m, scene) = world(false);
+        // upper-left corner of the yawed House's screen rect: the ray passes above/behind the box (north-west of
+        // it) and meets the ground north of the footprint, where the tree stands
+        let ray = ray_to(Vec3::new(9.95, 1.35, 9.75));
+        let obbs = house_obbs();
+        assert_eq!(obb_gate(&obbs, HitTarget::Building(BID), Some(ray)), Some(false));
+        let g = ground_point(ray);
+        assert!(!Rect::new(640.0, 640.0, 768.0, 704.0).contains(g), "{g}");
+        let r = pick_hits(&hits(false), &m, &scene, &obbs, Some(ray), Some(g), Vec2::splat(50.0));
+        assert_eq!(r, Some(Some(EntityRef::Node(NodeId(0)))));
+        // without model boxes (sprite fallback) the old rect rule still selects the building
+        let r = pick_hits(&hits(false), &m, &scene, &ModelObbs::default(), Some(ray), Some(g), Vec2::splat(50.0));
+        assert_eq!(r, Some(Some(EntityRef::Building(BID))));
+    }
+
+    #[test]
+    fn bare_footprint_ground_still_selects_the_building() {
+        let (m, scene) = world(false);
+        // a narrow model: the box covers only the middle; the cursor is on the footprint's east cell
+        let obbs = ModelObbs {
+            list: vec![(
+                HitTarget::Building(BID),
+                Obb { center: Vec3::new(11.0, 0.5, 10.5), half: Vec3::new(0.3, 0.5, 0.3), rot: Quat::IDENTITY },
+            )],
+        };
+        let ray = ray_to(Vec3::new(11.8, 0.0, 10.6));
+        assert_eq!(obb_gate(&obbs, HitTarget::Building(BID), Some(ray)), Some(false));
+        let g = ground_point(ray);
+        let r = pick_hits(&hits(false), &m, &scene, &obbs, Some(ray), Some(g), Vec2::splat(50.0));
+        assert_eq!(r, Some(Some(EntityRef::Building(BID))));
+    }
+
+    /// Where the ray meets the y = 0 plane, in sim px.
+    fn ground_point(r: Ray3d) -> Vec2 {
+        let t = -r.origin.y / r.direction.y;
+        let p = r.origin + *r.direction * t;
+        Vec2::new(p.x, p.z) * TILE
     }
 }

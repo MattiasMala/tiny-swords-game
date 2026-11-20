@@ -167,8 +167,10 @@ pub fn cell_hash(cx: i32, cy: i32) -> u32 {
 /// * `uv`: tile UV (0..1 per face; walls: `v` per one-level band);
 /// * `uv1.x`: texture-array layer; `uv1.y`: top faces → layer shown through transparent texels of an overlay tile,
 ///   walls → layer of the grass lip (top-face layer of the rim above); `-1` = none;
-/// * `col.r`: brightness (AO × jitter × contact shade); `col.g`: walls → distance below the wall top in tiles
-///   (lip where `< LIP_H`), others `NO_LIP`; `col.b`, `col.a` unused (1).
+/// * `col.r`: albedo brightness (per-block jitter); `col.g`: walls → distance below the wall top in tiles
+///   (lip where `< LIP_H`), others `NO_LIP`; `col.b`: ambient occlusion, 1 = open (corner AO on top faces, contact
+///   shade at the foot of walls), routed by the shader to the HD-2D fill and 30 % of the sun term (PLAN §3.6);
+///   `col.a` unused (1).
 #[derive(Default, Debug)]
 pub struct ChunkMesh {
     pub pos: Vec<[f32; 3]>,
@@ -185,12 +187,12 @@ impl ChunkMesh {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn vert(&mut self, p: Vec3, n: Vec3, uv: Vec2, layer: u32, aux: f32, shade: f32, lip_t: f32) {
+    fn vert(&mut self, p: Vec3, n: Vec3, uv: Vec2, layer: u32, aux: f32, (jitter, ao): (f32, f32), lip_t: f32) {
         self.pos.push(p.to_array());
         self.nrm.push(n.to_array());
         self.uv.push(uv.to_array());
         self.uv1.push([layer as f32, aux]);
-        self.col.push([shade, lip_t, 1.0, 1.0]);
+        self.col.push([jitter, lip_t, ao, 1.0]);
     }
 }
 
@@ -354,7 +356,7 @@ fn top_face(
         let (dx, dy) = corner_dirs[k];
         let a = ao(occl(dx, 0, c[k]), occl(0, dy, c[k]), occl(dx, dy, c[k]));
         aos[k] = a;
-        shade[k] = AO_LEVELS[a] * jitter;
+        shade[k] = AO_LEVELS[a];
     }
     // UVs: texture up = north; interior tiles get random flips (no visible repetition), except above a lip (the
     // lip continues the tile's bottom rows)
@@ -395,7 +397,7 @@ fn top_face(
     let n = (p[3] - p[0]).cross(p[1] - p[0]).normalize_or(Vec3::Y);
     let base = m.pos.len() as u32;
     for k in 0..4 {
-        m.vert(p[k], n, uvs[k], layer, under, shade[k], NO_LIP);
+        m.vert(p[k], n, uvs[k], layer, under, (jitter, shade[k]), NO_LIP);
     }
     // CCW seen from above: NW, SW, SE, NE; flip the diagonal against AO anisotropy
     if aos[0] + aos[2] > aos[1] + aos[3] {
@@ -518,7 +520,7 @@ fn side_face(
                 };
                 // contact darkening near the foot, lighter at the lip
                 let k = ((q.y - bottom) / LEVEL_HEIGHT).clamp(0.0, 1.0);
-                let shade = (0.66 + 0.34 * k) * jitter;
+                let shade = 0.66 + 0.34 * k;
                 let wall_top = ta + (tb - ta) * q.x;
                 let lip_t = if lip {
                     ((wall_top - q.y) / LEVEL_HEIGHT).max(0.0)
@@ -531,7 +533,7 @@ fn side_face(
                     Vec2::new(q.x, v),
                     layer,
                     lip_layer,
-                    shade,
+                    (jitter, shade),
                     lip_t,
                 );
             }

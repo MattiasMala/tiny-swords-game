@@ -5,7 +5,8 @@
 // * FX instances live in presentation time (`WorldClock`: frozen while the sim is paused) and are removed when
 //   `t·fps ≥ frames`. Events off screen (margin 80 px, 07 addenda L1) or not in sight are dropped. `follow` tracks a
 //   unit. The 2D draw-order shift `dy` becomes a foot `y + dy` lifted by `dy` px (same screen position).
-// * Flames, explosions and heals are unlit (bright at night, light sources); dust and splashes are lit.
+// * Flames, explosions and heals are HDR `Emissive` flipbooks (bloom, coloured VFX lights: orange explosions, green
+//   heals); dust and splashes are lit. Socket flipbooks of the 3D models (`SocketFxRequests`) use `Models/FX/*.png`.
 // * Clouds: 32 drifting horizontal quads high above the map, on render layer 1 — seen only by the sun's shadow pass,
 //   never by the camera — with a checker-dithered alpha so their shadow is ~half as dark as a solid one.
 
@@ -20,7 +21,8 @@ use crate::render::sprites::{
     Basis, DrawStage, Flavor, Layer, Painter, SpriteBatches, SpriteOpts, drawable, foot_world,
 };
 use crate::render::sprites_overlay::{LabelReq, LabelRequests};
-use crate::render::sprites_world::{Fog, NONE, Sheets};
+use crate::render::models::{SocketFxRequests, SocketKind};
+use crate::render::sprites_world::{FLAME_GAIN, Fog, NONE, Sheets};
 use crate::render::terrain::FogTexture;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -111,6 +113,7 @@ impl Plugin for FxPlugin {
                         .chain()
                         .in_set(crate::render::sprites::SpriteSystems::Prepare),
                     draw_fx.in_set(DrawStage::Fill),
+                    draw_socket_fx.in_set(DrawStage::Late),
                     draw_floats.in_set(DrawStage::Late),
                     clouds,
                 )
@@ -302,30 +305,51 @@ fn draw_fx(
             foot_world(map, f.x, f.y + f.dy)
         };
         let lift = if water { 0.0 } else { f.dy.max(0.0) };
+        // HD-2D: flames, explosions and heals are HDR emissive flipbooks (bloom); dust and splashes are lit
         let (flavor, color) = match f.kind {
             FxKind::Dust1 | FxKind::Dust2 | FxKind::Splash => (Flavor::LitFlat, fog.tint(f.x, f.y)),
-            _ => (Flavor::Overlay, [1.0; 4]),
+            _ => (Flavor::Emissive, [FLAME_GAIN, FLAME_GAIN, FLAME_GAIN, 1.0]),
         };
         p.sprite(Layer::Dynamic, flavor, f.sheet, fr, foot, SpriteOpts {
             scale: f.scale,
             lift,
             color,
             fold: lift <= 0.0,
-            pull: if flavor == Flavor::Overlay { 0.2 } else { 0.05 },
+            pull: if flavor == Flavor::Emissive { 0.2 } else { 0.05 },
             ..default()
         });
-        if matches!(f.kind, FxKind::Boom1 | FxKind::Boom2) {
-            let k = 1.0 - (f.t * f.fps / f.frames.max(1) as f32).clamp(0.0, 1.0);
-            lights.push(LightSrc {
-                pos: foot + basis.up * (lift + 40.0),
-                r: 260.0 * f.scale,
-                power: 1.6 * k,
-                seed: f.x,
-                flick: 0.2,
-            });
+        if let Some(l) = vfx_light(f, foot + Vec3::Y * (lift * PX)) {
+            lights.push(l);
         }
     }
 }
+
+/// Coloured VFX light of an FX instance at its source (PLAN §3.8, L7): explosions orange for 0.6 s, heals pale
+/// green for 0.5 s, fire flipbooks warm. LIGHT places the point light 0.5 units above `src`.
+fn vfx_light(f: &FxInst, src: Vec3) -> Option<LightSrc> {
+    let fade = |dur: f32| 1.0 - (f.t / dur).clamp(0.0, 1.0);
+    let l = match f.kind {
+        FxKind::Boom1 | FxKind::Boom2 => LightSrc {
+            color: BOOM_LIGHT,
+            shadow: true,
+            ..LightSrc::warm(src, 260.0 * f.scale, 1.6 * fade(0.6), f.x, 0.2)
+        },
+        FxKind::Heal => LightSrc {
+            color: HEAL_LIGHT,
+            ..LightSrc::warm(src, 150.0 * f.scale, 0.9 * fade(0.5), f.x, 0.0)
+        },
+        FxKind::Fire1 | FxKind::Fire2 | FxKind::Fire3 => {
+            LightSrc::warm(src, 160.0 * f.scale, 0.8 * fade(f.frames as f32 / f.fps.max(1.0)), f.x, 0.4)
+        }
+        _ => return None,
+    };
+    (l.power > 0.01).then_some(l)
+}
+
+/// Explosion light colour (linear).
+pub const BOOM_LIGHT: Vec3 = Vec3::new(1.0, 0.55, 0.25);
+/// Heal light colour (linear).
+pub const HEAL_LIGHT: Vec3 = Vec3::new(0.6, 1.0, 0.7);
 
 /// Floating "+N" texts: resource icon + label rising 28 px/s for 1.2 s (07 §8.5).
 fn draw_floats(
@@ -510,5 +534,50 @@ fn clouds(
         if let Some(&(x, y, _, _)) = st.list.get(cs.0) {
             tf.translation = Vec3::new((x + 288.0) * PX, CLOUD_HEIGHT, (y + 128.0) * PX);
         }
+    }
+}
+
+/// Socket flipbooks requested by MODELS (`SocketFxRequests`, filled in `DrawStage::Fill`) drawn with the
+/// `Models/FX/*.png` sheets: fire / candle / sparkle are HDR `Emissive` (bloom), smoke is lit `Translucent`.
+/// Scale = `height_world · 64 / frame_h`, frame = `floor(t·fps + phase)` in presentation time (frozen when paused).
+fn draw_socket_fx(
+    atlas: Res<SpriteAtlas>,
+    sheets: Res<Sheets>,
+    basis: Res<Basis>,
+    clock: Res<WorldClock>,
+    req: Res<SocketFxRequests>,
+    mut batches: ResMut<SpriteBatches>,
+) {
+    if req.list.is_empty() || !atlas.ready || !basis.valid || !sheets.ready || batches.pages == 0 {
+        return;
+    }
+    let t = clock.t;
+    let mut p = Painter {
+        batches: &mut batches,
+        basis: &basis,
+        atlas: &atlas,
+    };
+    for s in &req.list {
+        let (i, flavor, gain, alpha, pull) = match s.kind {
+            SocketKind::Fire => (0, Flavor::Emissive, 3.0, 1.0, 0.15),
+            SocketKind::Candle => (1, Flavor::Emissive, 3.0, 1.0, 0.12),
+            SocketKind::Sparkle => (2, Flavor::Emissive, 5.0, 1.0, 0.15),
+            SocketKind::Smoke => (3, Flavor::Translucent, 1.0, 0.8, 0.05),
+        };
+        let sh = sheets.model_fx[i];
+        if sh == NONE || !s.pos.is_finite() {
+            continue;
+        }
+        let sheet = *atlas.sheet(sh);
+        let scale = (s.height_world * 64.0 / sheet.fh.max(1.0)).clamp(0.05, 8.0);
+        let fps = if s.fps > 0.0 { s.fps } else { sheet.fps };
+        let fr = (t * fps as f64 + s.phase as f64).floor() as i64;
+        p.sprite(Layer::Dynamic, flavor, sh, fr, s.pos, SpriteOpts {
+            scale,
+            color: [gain, gain, gain, alpha],
+            fold: false,
+            pull,
+            ..default()
+        });
     }
 }

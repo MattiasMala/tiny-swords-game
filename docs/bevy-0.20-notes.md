@@ -172,6 +172,10 @@ wasm-bindgen --target web --no-typescript --out-dir web/pkg --out-name ts_client
 wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int -o web/pkg/ts_client_bg.wasm web/pkg/ts_client_bg.wasm   # optional, from binaryen
 ```
 
+This project builds twice (HD-2D, `docs/hd2d/PLAN.md` §2.1): `build-web.*` writes `web/pkg-webgl2/` (default
+features) and `web/pkg-webgpu/` (`--no-default-features --features webgpu`); `web/index.html` picks one at runtime.
+The single `web/pkg` above is the generic Bevy example layout.
+
 Bevy's table (July 2022): "z"+fat+cgu1 gives 4.8 MB after wasm-opt, against 13 MB for the default
 build. Serve the `.wasm` with `Content-Type: application/wasm` and compress it (brotli or gzip).
 

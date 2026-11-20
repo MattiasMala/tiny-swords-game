@@ -24,6 +24,7 @@
 use crate::AppState;
 use crate::dev::DevArgs;
 use crate::link::{LinkRequest, LobbyState};
+use crate::render::models::ModelLibrary;
 use bevy::asset::{LoadState, RenderAssetUsages};
 use bevy::image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
 use bevy::platform::collections::HashMap;
@@ -35,6 +36,36 @@ use serde::Deserialize;
 pub const MANIFEST_JSON: &str = include_str!("../../../docs/spec/assets.json");
 /// Embedded UI font (fonts/Fredoka.ttf, weight 600 is synthesised by the renderer as needed).
 pub const FONT_BYTES: &[u8] = include_bytes!("../../../fonts/Fredoka.ttf");
+
+/// HD-2D socket FX sheets (`assets/Models/FX/*.png`, the user's read-only library, not in `assets.json`): added to the
+/// sprite atlas through this supplementary list. `(rel path, frame w, frame h, frames, fps, anchor x, anchor y)`;
+/// flames / smoke are anchored at their base, sparkles at their centre. Order = `SocketKind` (fire, candle,
+/// sparkle, smoke). A missing file only disables that socket flipbook (never blocks the loading screen).
+pub const MODEL_FX_SHEETS: [(&str, u32, u32, u32, f32, f32, f32); 4] = [
+    ("Models/FX/fire.png", 32, 40, 8, 10.0, 16.0, 39.0),
+    ("Models/FX/candle.png", 12, 18, 6, 10.0, 6.0, 17.0),
+    ("Models/FX/sparkle.png", 15, 15, 6, 10.0, 7.5, 7.5),
+    ("Models/FX/smoke.png", 20, 36, 8, 8.0, 10.0, 34.0),
+];
+
+/// Manifest rows of `MODEL_FX_SHEETS`.
+pub fn supplementary_entries() -> Vec<AssetEntry> {
+    MODEL_FX_SHEETS
+        .iter()
+        .map(|&(rel, fw, fh, frames, fps, ax, ay)| AssetEntry {
+            path: format!("assets/{rel}"),
+            w: fw * frames,
+            h: fh,
+            fw,
+            fh,
+            frames,
+            kind: "fx".to_string(),
+            ax: Some(ax),
+            ay: Some(ay),
+            fps: Some(fps),
+        })
+        .collect()
+}
 
 /// Side of one atlas page in texels (safe on every WebGL2 device).
 pub const ATLAS_PAGE: u32 = 2048;
@@ -83,6 +114,8 @@ pub struct GameAssets {
     pub loaded: usize,
     pub total: usize,
     pub failed: usize,
+    /// rows from this index on are optional (`supplementary_entries`): a failure there only warns
+    pub optional_from: usize,
 }
 
 impl GameAssets {
@@ -132,6 +165,7 @@ pub fn use_of(rel: &str) -> Use {
     }
     if rel.starts_with("Units/")
         || rel.starts_with("Particle FX/")
+        || rel.starts_with("Models/FX/")
         || rel.starts_with("Terrain/Resources/")
         || rel.starts_with("Terrain/Decorations/Bushes/")
         || rel.starts_with("Terrain/Decorations/Rocks")
@@ -145,7 +179,7 @@ pub fn use_of(rel: &str) -> Use {
 
 /// Whether semi-transparent pixels of this image are baked ground shadows to strip (world sprites).
 fn strips_shadow(rel: &str) -> bool {
-    !(rel.starts_with("UI Elements/") || rel.starts_with("Particle FX/"))
+    !(rel.starts_with("UI Elements/") || rel.starts_with("Particle FX/") || rel.starts_with("Models/"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -168,6 +202,9 @@ pub struct AtlasFrame {
     /// crop offset inside the original frame (px, origin top-left)
     pub ox: u16,
     pub oy: u16,
+    /// lowest opaque row (exclusive, frame px) over EVERY frame of this frame's sheet: grounded billboards stand on
+    /// it (the baked ground shadows under feet / trunks are stripped, which leaves a few empty rows above the anchor)
+    pub sheet_bottom: u16,
 }
 
 impl AtlasFrame {
@@ -289,6 +326,66 @@ pub fn overlay_regions() -> Vec<(String, &'static str, [u32; 4])> {
     v
 }
 
+/// Procedurally generated multi-frame sheets (HD-2D, PLAN §3.4 / §3.9): `(name, frame w, frame h, frames, rgba)`
+/// with the frames side by side (row stride `fw · frames`).
+fn generated_sheets() -> Vec<(String, u32, u32, u32, Vec<u8>)> {
+    let mut v = Vec::new();
+    // contact blob: soft 2:1 ellipse (drawn as a ground quad, so the texture is round), alpha 1 in the middle
+    {
+        let n = 32u32;
+        let mut px = vec![0u8; (n * n * 4) as usize];
+        for y in 0..n {
+            for x in 0..n {
+                let dx = (x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let dy = (y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let a = (1.0 - ((r - 0.35) / 0.65).clamp(0.0, 1.0)).powf(1.6);
+                let i = ((y * n + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+            }
+        }
+        v.push(("gen:blob".to_string(), n, n, 1, px));
+    }
+    // speck (motes, fireflies, embers): 3×3 plus with a solid core (alpha-masked: no soft edge)
+    {
+        let n = 3u32;
+        let mut px = vec![0u8; (n * n * 4) as usize];
+        for (x, y) in [(1u32, 0u32), (0, 1), (1, 1), (2, 1), (1, 2)] {
+            let i = ((y * n + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        v.push(("gen:spark".to_string(), n, n, 1, px));
+    }
+    // water-rock ripple: 16 frames of an expanding ring (round texture, flattened on the ground), fading out
+    {
+        let (n, frames) = (48u32, 16u32);
+        let stride = n * frames;
+        let mut px = vec![0u8; (stride * n * 4) as usize];
+        for f in 0..frames {
+            let k = f as f32 / frames as f32;
+            let radius = 0.42 + 0.5 * k;
+            let alpha = (1.0 - k).powf(0.8) * 0.85;
+            for y in 0..n {
+                for x in 0..n {
+                    let dx = (x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let dy = (y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    // 1.5-texel ring, pixel-art hard edge
+                    if (r - radius).abs() <= 1.5 / n as f32 * 2.0 && alpha > 0.04 {
+                        let i = ((y * stride + f * n + x) * 4) as usize;
+                        px[i..i + 4].copy_from_slice(&[255, 255, 255, (alpha * 255.0) as u8]);
+                    }
+                }
+            }
+        }
+        v.push(("gen:ripple".to_string(), n, n, frames, px));
+    }
+    for (name, w, h, px) in generated_sprites() {
+        v.push((name, w, h, 1, px));
+    }
+    v
+}
+
 /// Procedurally generated atlas sprites: `(name, w, h, rgba)`.
 fn generated_sprites() -> Vec<(String, u32, u32, Vec<u8>)> {
     let mut v = Vec::new();
@@ -377,6 +474,10 @@ struct AtlasBuild {
     todo: Vec<usize>,
     started: bool,
     done: bool,
+    /// left the loading screen (after the models)
+    finished: bool,
+    /// when the wait for the model library started
+    models_since: Option<f64>,
 }
 
 fn rgba8(img: &Image) -> Option<std::borrow::Cow<'_, [u8]>> {
@@ -533,7 +634,7 @@ impl Plugin for AssetsPlugin {
             .add_systems(OnEnter(AppState::Loading), spawn_loading_screen)
             .add_systems(
                 Update,
-                (scan_loaded, track_loading)
+                (scan_loaded, track_loading, track_models)
                     .chain()
                     .run_if(in_state(AppState::Loading)),
             );
@@ -547,7 +648,9 @@ fn start_loading(
     mut build: ResMut<AtlasBuild>,
 ) {
     ga.font = fonts.add(Font::from_bytes(FONT_BYTES.to_vec()));
-    let manifest = parse_manifest();
+    let mut manifest = parse_manifest();
+    ga.optional_from = manifest.len();
+    manifest.extend(supplementary_entries());
     let mut images = Vec::with_capacity(manifest.len());
     let mut by_path = HashMap::default();
     let mut total = 0;
@@ -623,7 +726,7 @@ fn pack_atlas(
     enum Src {
         Frame { mi: usize, f: usize, bb: [u32; 4] },
         Region { mi: usize, rect: [u32; 4] },
-        Gen { gi: usize },
+        Gen { gi: usize, f: u32 },
     }
     struct Item {
         frame_slot: usize,
@@ -631,7 +734,7 @@ fn pack_atlas(
         w: u32,
         h: u32,
     }
-    let generated = generated_sprites();
+    let generated = generated_sheets();
     let mut items: Vec<Item> = Vec::new();
     let mut frames: Vec<AtlasFrame> = Vec::new();
     let mut sheets: Vec<Sheet> = Vec::new();
@@ -699,15 +802,18 @@ fn pack_atlas(
         by_name.insert(name, id);
     }
     // generated
-    for (gi, (name, w, h, _)) in generated.iter().enumerate() {
-        let slot = frames.len();
-        frames.push(AtlasFrame::default());
-        items.push(Item {
-            frame_slot: slot,
-            src: Src::Gen { gi },
-            w: *w,
-            h: *h,
-        });
+    for (gi, (name, w, h, n, _)) in generated.iter().enumerate() {
+        let first = frames.len();
+        for f in 0..*n {
+            let slot = frames.len();
+            frames.push(AtlasFrame::default());
+            items.push(Item {
+                frame_slot: slot,
+                src: Src::Gen { gi, f },
+                w: *w,
+                h: *h,
+            });
+        }
         let id = sheets.len() as SheetId;
         sheets.push(Sheet {
             fw: *w as f32,
@@ -715,8 +821,8 @@ fn pack_atlas(
             ax: *w as f32 * 0.5,
             ay: *h as f32 * 0.5,
             fps: 0.0,
-            frames: 1,
-            first: slot as u32,
+            frames: *n as u16,
+            first: first as u32,
         });
         by_name.insert(name.clone(), id);
     }
@@ -776,9 +882,9 @@ fn pack_atlas(
                 }
                 (0, 0)
             }
-            Src::Gen { gi } => {
-                let (_, gw, _, data) = &generated[gi];
-                packer.blit(page, px, py, data, *gw, 0, 0, w, h, false);
+            Src::Gen { gi, f } => {
+                let (_, gw, _, n, data) = &generated[gi];
+                packer.blit(page, px, py, data, gw * n, f * gw, 0, w, h, false);
                 (0, 0)
             }
         };
@@ -790,7 +896,21 @@ fn pack_atlas(
             h: h as u16,
             ox: ox as u16,
             oy: oy as u16,
+            sheet_bottom: 0,
         };
+    }
+    // sheet-wide content bottom (one value per sheet: animations keep their own foot motion)
+    for s in &sheets {
+        let range = s.first as usize..(s.first as usize + s.frames as usize).min(frames.len());
+        let bottom = frames[range.clone()]
+            .iter()
+            .filter(|f| !f.is_empty())
+            .map(|f| f.oy + f.h)
+            .max()
+            .unwrap_or(0);
+        for f in &mut frames[range] {
+            f.sheet_bottom = bottom;
+        }
     }
 
     let n_pages = packer.pages.len();
@@ -906,10 +1026,6 @@ fn track_loading(
     mut atlas: ResMut<SpriteAtlas>,
     mut text: Query<&mut Text, With<LoadingText>>,
     mut bar: Query<&mut Node, With<LoadingBar>>,
-    dev: Res<DevArgs>,
-    lobby: Res<LobbyState>,
-    mut req: MessageWriter<LinkRequest>,
-    mut next: ResMut<NextState<AppState>>,
 ) {
     if build.done {
         return;
@@ -927,7 +1043,11 @@ fn track_loading(
             LoadState::Loaded => loaded += 1,
             LoadState::Failed(_) => {
                 failed += 1;
-                first_failed.get_or_insert(i);
+                if i < ga.optional_from {
+                    first_failed.get_or_insert(i);
+                } else {
+                    warn_once!("effetti dei modelli non caricati: fiamme dei socket disattivate");
+                }
             }
             _ => {}
         }
@@ -977,6 +1097,47 @@ fn track_loading(
     build.scanned.clear();
     build.todo.clear();
     info!("asset caricati: {loaded} (falliti {failed})");
+}
+
+/// After the sprite atlas: wait for the 3D model library (`Caricamento modelli {n}/{m}`), at most
+/// `MODELS_TIMEOUT` seconds (then fail-soft: uncovered kinds keep their sprites), then leave the loading screen.
+#[allow(clippy::too_many_arguments)]
+fn track_models(
+    models: Res<ModelLibrary>,
+    time: Res<Time<Real>>,
+    mut build: ResMut<AtlasBuild>,
+    mut text: Query<&mut Text, With<LoadingText>>,
+    mut bar: Query<&mut Node, With<LoadingBar>>,
+    dev: Res<DevArgs>,
+    lobby: Res<LobbyState>,
+    mut req: MessageWriter<LinkRequest>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if !build.done || build.finished {
+        return;
+    }
+    let now = time.elapsed_secs_f64();
+    let since = *build.models_since.get_or_insert(now);
+    let (n, m) = models.progress();
+    if m > 0 {
+        let s = format!("Caricamento modelli {n}/{m}");
+        for mut t in &mut text {
+            if t.0 != s {
+                t.0 = s.clone();
+            }
+        }
+        for mut b in &mut bar {
+            b.width = percent(100.0 * n as f32 / m.max(1) as f32);
+        }
+    }
+    let ready = models.ready();
+    if !ready && now - since < MODELS_TIMEOUT {
+        return;
+    }
+    if !ready {
+        warn!("modelli 3D non pronti dopo {MODELS_TIMEOUT} s ({n}/{m}): restano gli sprite");
+    }
+    build.finished = true;
     next.set(AppState::Menu);
     if dev.solo {
         req.write(LinkRequest::StartSolo {
@@ -985,6 +1146,9 @@ fn track_loading(
         });
     }
 }
+
+/// Longest wait for the model library on the loading screen (PLAN §4.3).
+const MODELS_TIMEOUT: f64 = 20.0;
 
 #[cfg(test)]
 mod tests {
@@ -1008,6 +1172,44 @@ mod tests {
     }
 
     #[test]
+    fn model_fx_sheets_match_the_library_files() {
+        // the frame sizes in MODEL_FX_SHEETS must match the user's PNG strips (read-only, never written)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for e in supplementary_entries() {
+            assert_eq!(use_of(e.rel()), Use::World);
+            assert!(!strips_shadow(e.rel()));
+            let Ok(bytes) = std::fs::read(root.join(e.rel())) else {
+                continue; // library not checked out: the loader fails soft
+            };
+            assert!(bytes.len() > 24 && &bytes[1..4] == b"PNG", "{}", e.rel());
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            assert_eq!((w, h), (e.fw * e.frames, e.fh), "{}", e.rel());
+        }
+    }
+
+    #[test]
+    fn generated_sheets_have_their_frames() {
+        let g = generated_sheets();
+        for (name, w, h, n, px) in &g {
+            assert_eq!(px.len(), (w * n * h * 4) as usize, "{name}");
+        }
+        let ripple = g.iter().find(|s| s.0 == "gen:ripple").expect("ripple");
+        assert_eq!(ripple.3, 16);
+        // the ring fades: the last frame is fainter than the first
+        let alpha = |f: u32| {
+            let (w, h, n) = (ripple.1, ripple.2, ripple.3);
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| ((y * w * n + f * w + x) * 4 + 3) as usize))
+                .map(|i| ripple.4[i] as u32)
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(alpha(15) < alpha(0));
+        assert!(g.iter().any(|s| s.0 == "gen:blob") && g.iter().any(|s| s.0 == "gen:spark"));
+    }
+
+    #[test]
     fn frame_sub_rect() {
         let f = AtlasFrame {
             page: 0,
@@ -1017,6 +1219,7 @@ mod tests {
             h: 40,
             ox: 10,
             oy: 20,
+            sheet_bottom: 60,
         };
         let (r, uv) = f.sub(0.0, 30.0, 1000.0, 1000.0).unwrap();
         assert_eq!(r, [10.0, 30.0, 60.0, 60.0]);

@@ -63,6 +63,11 @@ fn asset_root() -> String {
 /// Builds and runs the app (returns immediately on the web).
 pub fn run() {
     let dev = dev::DevArgs::from_env();
+    // `--size WxH` (dev): exact physical size, scale factor 1 (HD-2D screenshots, docs/hd2d/PLAN.md §9)
+    let resolution = match dev.size {
+        Some(s) => WindowResolution::new(s.x, s.y).with_scale_factor_override(1.0),
+        None => WindowResolution::new(1280, 720),
+    };
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -72,7 +77,7 @@ pub fn run() {
                     canvas: Some("#game".into()),
                     fit_canvas_to_parent: true,
                     prevent_default_event_handling: true,
-                    resolution: WindowResolution::new(1280, 720),
+                    resolution,
                     ..default()
                 }),
                 ..default()

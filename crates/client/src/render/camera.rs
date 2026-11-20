@@ -112,6 +112,13 @@ impl CameraRig {
         self.transform_for(self.cur_focus, self.cur_zoom)
     }
 
+    /// Ray through the screen centre of the displayed state: from the eye toward the aimed point (HD-2D DoF focus:
+    /// `ray_ground_hit(map, rig.focus_ray())` is the ground under the screen centre).
+    pub fn focus_ray(&self) -> Ray3d {
+        let tf = self.transform();
+        Ray3d::new(tf.translation, tf.forward())
+    }
+
     /// Clamps the targets into the map / zoom limits.
     pub fn clamp(&mut self) {
         if !self.focus.is_finite() {
@@ -376,6 +383,8 @@ fn spawn_camera(mut commands: Commands, mut rig: ResMut<CameraRig>, dev: Res<Dev
     commands.spawn((
         RtsCamera,
         Camera3d::default(),
+        // analytic tonemapper from the first frame: the LUT tonemappers are compiled out (HD-2D B8)
+        bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
         Projection::Perspective(PerspectiveProjection {
             fov: FOV_DEG.to_radians(),
             near: 0.5,
@@ -518,5 +527,20 @@ mod tests {
         let ray = Ray3d::new(Vec3::new(5.0, 10.0, 5.0), Dir3::new(Vec3::new(0.0, -1.0, 0.0)).unwrap());
         let p = ray_ground_hit(None, ray).unwrap();
         assert!((p.y - WATER_Y).abs() < 1e-5 && (p.x - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn focus_ray_aims_at_the_focus() {
+        let mut r = CameraRig::default();
+        r.cur_focus = Vec2::new(640.0, 1280.0);
+        r.cur_zoom = 1.0;
+        let ray = r.focus_ray();
+        // passes through the aimed point (focus at FOCUS_Y), pitched 45° down, looking north (-Z)
+        let target = Vec3::new(640.0 * PX, FOCUS_Y, 1280.0 * PX);
+        let along = (target - ray.origin).dot(*ray.direction);
+        assert!((ray.origin + *ray.direction * along).distance(target) < 1e-3);
+        assert!((along - BASE_DISTANCE).abs() < 1e-3);
+        assert!((ray.direction.y + PITCH_DEG.to_radians().sin()).abs() < 1e-4);
+        assert!(ray.direction.z < 0.0);
     }
 }

@@ -26,12 +26,27 @@
 // * Pixel (ax, ay) of a frame lands on the foot point; 1 sprite px = 1/64 world unit (`consts::PX`).
 // * Picking: every pickable sprite in view is projected to a screen rect (`SpriteHits`, rebuilt each frame) using the
 //   JS hit boxes of `control.js pick()` (units first, then buildings / points, sheep, nodes, trees).
+//
+// HD-2D (docs/hd2d/PLAN.md §3.4, §6.3)
+// * `Lit` / `LitFlat` / `Translucent` (+ `Shadow`) batches use `SpriteMaterial` (HD-2D fill + sprite floor,
+//   `sprite_material.rs`); `Overlay`, `Glow`, `Emissive` and `OverlayTop` stay unlit `StandardMaterial`s. `OverlayTop`
+//   batches move to `OVERLAY_LAYER` as soon as an `OverlayCamera` exists (before that they render like `Overlay`).
+// * Shadow proxies face the sun azimuth (`Basis::shadow_right`, from the `Sun` transform) and reach 1 sprite px
+//   below the foot, so a shadow is always the full silhouette and touches the feet.
+// * `SpriteOpts::mode`: `Upright` billboards (default), `Decal` (flat on the ground, art proportions kept on screen at
+//   the camera pitch, no shadow) and `Crossed` (two vertical-ish quads at yaw ±30°, the second mirrored; they cast
+//   their own silhouette shadows through copies in the `Shadow` batch).
 
 use crate::AppState;
 use crate::assets::{AtlasFrame, SheetId, SpriteAtlas};
 use crate::mirror::Mirror;
 use crate::render::camera::{CameraRig, RtsCamera};
 use crate::render::consts::PX;
+use crate::render::hd2d::Hd2dLight;
+use crate::render::light::Sun;
+use crate::render::post::OverlayCamera;
+use crate::render::sprite_material::{SpriteExt, SpriteMaterial, SpriteMaterialPlugin};
+use bevy::pbr::ExtendedMaterial;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::camera::visibility::RenderLayers;
@@ -188,8 +203,18 @@ pub enum Flavor {
     Glow = 4,
     /// vertical shadow-caster proxies of `Lit` quads (shadow-only render layer, filled by `Painter`)
     Shadow = 5,
+    /// alpha mask, unlit, HDR vertex colour (flames, sparkles: bloom), writes depth, no shadow casting, fogged
+    /// (HD-2D §6.3 S1)
+    Emissive = 6,
+    /// floating overlays (bars, brackets, labels, ribbons): unlit blend, not fogged. HD-2D: rendered by the overlay
+    /// camera on `OVERLAY_LAYER` (no DoF/grade/tonemap); until that camera exists, identical to `Overlay`.
+    OverlayTop = 7,
 }
-pub const FLAVORS: usize = 6;
+pub const FLAVORS: usize = 8;
+
+/// Render layer of the overlay camera (`render::post::OverlayCamera`, HD-2D D-G). Layer 1 is the shadow-only layer
+/// (`fx::SHADOW_ONLY_LAYER`); the sun must never be on this layer.
+pub const OVERLAY_LAYER: usize = 2;
 
 /// System sets of the sprite pipeline (Update): prepare (clock, camera basis) → draw (fill batches) → upload.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -269,16 +294,35 @@ pub struct Batch {
     shown: bool,
 }
 
+/// Material of one batch: lit billboards use `SpriteMaterial`, unlit flavours a plain `StandardMaterial`.
+#[derive(Clone, Debug)]
+pub enum BatchMat {
+    Sprite(Handle<SpriteMaterial>),
+    Std(Handle<StandardMaterial>),
+}
+
+/// Whether a flavour is drawn with `SpriteMaterial` (HD-2D lit) rather than an unlit `StandardMaterial`.
+#[inline]
+pub fn uses_sprite_material(fl: Flavor) -> bool {
+    matches!(
+        fl,
+        Flavor::Lit | Flavor::LitFlat | Flavor::Translucent | Flavor::Shadow
+    )
+}
+
 /// All batches + their materials (created once the atlas is ready).
 #[derive(Resource, Default)]
 pub struct SpriteBatches {
     pub pages: usize,
     pub batches: Vec<Batch>,
-    pub materials: Vec<Handle<StandardMaterial>>,
+    /// `page * FLAVORS + flavour`
+    pub materials: Vec<BatchMat>,
     /// static layer key of the last rebuild (`None` = rebuild)
     pub static_key: Option<u64>,
-    /// whether lighting is enabled (quality level > 0): flips `unlit` on the lit materials
+    /// whether lighting is enabled (`Hd2dLight::lit`, quality level > 0); part of the static key
     pub lit: bool,
+    /// `OverlayTop` batches are on `OVERLAY_LAYER` (an `OverlayCamera` exists)
+    overlay_layer: bool,
 }
 
 impl SpriteBatches {
@@ -318,6 +362,9 @@ pub struct Basis {
     pub down_ground: Vec3,
     /// unit vector from the scene towards the camera (horizontal)
     pub toward: Vec3,
+    /// world offset of one sprite px along the shadow proxies: horizontal, perpendicular to the sun azimuth (the
+    /// proxies face the sun, HD-2D D-J), oriented like `right` so silhouettes are not mirrored
+    pub shadow_right: Vec3,
     pub eye: Vec3,
     pub clip_from_world: Mat4,
     /// logical viewport size
@@ -334,6 +381,7 @@ impl Default for Basis {
             up: Vec3::Y * PX,
             down_ground: Vec3::Z * PX,
             toward: Vec3::Z,
+            shadow_right: Vec3::X * PX,
             eye: Vec3::new(0.0, 30.0, 30.0),
             clip_from_world: Mat4::IDENTITY,
             viewport: Vec2::new(1280.0, 720.0),
@@ -378,6 +426,60 @@ impl Basis {
     }
 }
 
+/// Horizontal axis of the sun-facing shadow proxies: perpendicular to the sun azimuth, oriented like the camera's
+/// `right` (unit vector; falls back to `right` when the sun is straight overhead).
+pub fn shadow_axis(to_sun: Vec3, right: Vec3) -> Vec3 {
+    let h = Vec3::new(to_sun.x, 0.0, to_sun.z);
+    let r = Vec3::new(right.x, 0.0, right.z).normalize_or(Vec3::X);
+    if h.length_squared() < 1e-6 {
+        return r;
+    }
+    let a = h.normalize().cross(Vec3::Y);
+    if a.dot(r) < 0.0 { -a } else { a }
+}
+
+/// How far (sprite px) shadow proxies reach below the foot so the shadow touches the feet (PLAN §3.4).
+pub const FOOT_CONTACT: f32 = 1.0;
+/// Largest gap (frame px) between a sheet's lowest opaque row and its anchor that grounded billboards close (the
+/// stripped baked shadows under units, sheep, trees, bushes: 3–7 px). Larger gaps are deliberate and kept.
+pub const MAX_FOOT_GAP: f32 = 12.0;
+
+/// Frame px a grounded upright billboard is lowered by so its art (and therefore its shadow proxy) stands ON the
+/// ground: the sheet-wide gap between the lowest opaque row and the anchor (one value per sheet, so animations keep
+/// their foot motion). In 2D the stripped baked shadow filled that gap; in 3D the feet would float above their own
+/// shadow (L3). Only lit, folded, unlifted, unrotated upright draws; FX, overlays and lifted sprites are untouched.
+#[inline]
+pub fn foot_gap(f: &AtlasFrame, ay: f32, flavor: Flavor, o: &SpriteOpts) -> f32 {
+    let grounded = matches!(o.mode, SpriteMode::Upright | SpriteMode::Crossed)
+        && o.fold
+        && o.lift <= 0.0
+        && o.rot == 0.0
+        && matches!(flavor, Flavor::Lit | Flavor::LitFlat | Flavor::Translucent);
+    if !grounded || f.sheet_bottom == 0 {
+        return 0.0;
+    }
+    let gap = ay - f.sheet_bottom as f32;
+    if gap > 0.0 && gap <= MAX_FOOT_GAP { gap } else { 0.0 }
+}
+/// Yaw of each crossed quad (radians, ±).
+pub const CROSS_YAW: f32 = std::f32::consts::FRAC_PI_6;
+/// Height of ground decals above the ground (world units).
+pub const DECAL_LIFT: f32 = 0.002;
+
+/// How a sprite is presented in the 3D world (HD-2D §3.4, the user's 2D list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpriteMode {
+    /// camera-facing billboard (units, trees, bushes, FX)
+    #[default]
+    Upright,
+    /// flat on the ground, art proportions kept on screen (puddles, pebbles, lilypads, clover, low flowers); the
+    /// quad lies at `foot.y + DECAL_LIFT` and extends from the anchor away from the camera; never casts a shadow
+    Decal,
+    /// two crossed quads at yaw ±`CROSS_YAW` (each widened so it projects to the sprite width, the second mirrored);
+    /// with `Flavor::Lit` they cast their own silhouette shadows (copies in the `Shadow` batch, no proxy)
+    Crossed,
+}
+
 /// Options of one sprite draw.
 #[derive(Clone, Copy, Debug)]
 pub struct SpriteOpts {
@@ -396,6 +498,8 @@ pub struct SpriteOpts {
     pub fold: bool,
     /// pull towards the camera (world units) without changing the projection (overlays)
     pub pull: f32,
+    /// presentation (upright billboard / ground decal / crossed quads)
+    pub mode: SpriteMode,
 }
 
 impl Default for SpriteOpts {
@@ -410,6 +514,7 @@ impl Default for SpriteOpts {
             rot: 0.0,
             fold: true,
             pull: 0.0,
+            mode: SpriteMode::Upright,
         }
     }
 }
@@ -436,8 +541,10 @@ impl Painter<'_> {
         }
     }
 
-    /// Vertical, unstretched shadow-caster copy of a quad (local px `[x0, x1, ybot, ytop]` around the anchor, y up).
-    /// Rows below the anchor of a grounded sprite are dropped (they lie on / under the ground).
+    /// Vertical, unstretched shadow-caster copy of a quad (local px `[x0, x1, ybot, ytop]` around the anchor, y up),
+    /// facing the sun azimuth (`Basis::shadow_right`). Rows more than `FOOT_CONTACT` px below the anchor of a
+    /// grounded sprite are dropped (they lie on / under the ground); the bottom edge reaches `FOOT_CONTACT` px under
+    /// the foot so the shadow touches the feet.
     #[allow(clippy::too_many_arguments)]
     fn shadow_proxy(
         &mut self,
@@ -450,14 +557,14 @@ impl Painter<'_> {
         flip: bool,
     ) {
         let [x0, x1, mut ybot, ytop] = rect;
-        if lift <= 0.0 && ybot < 0.0 {
-            if ytop <= 0.0 {
+        if lift <= 0.0 && ybot < -FOOT_CONTACT {
+            if ytop <= -FOOT_CONTACT {
                 return;
             }
-            uv[3] = uv[1] + (uv[3] - uv[1]) * (ytop / (ytop - ybot));
-            ybot = 0.0;
+            uv[3] = uv[1] + (uv[3] - uv[1]) * ((ytop + FOOT_CONTACT) / (ytop - ybot));
+            ybot = -FOOT_CONTACT;
         }
-        let r = self.basis.right;
+        let r = self.basis.shadow_right;
         let up = Vec3::Y * PX;
         let base = foot + up * lift;
         let c = [
@@ -468,6 +575,49 @@ impl Painter<'_> {
         ];
         if let Some(buf) = self.batches.buf(layer, page, Flavor::Shadow) {
             buf.quad(c, uv, [1.0; 4], flip);
+        }
+    }
+
+    /// Crossed quads (`SpriteMode::Crossed`): the camera `right` axis yawed by ±`CROSS_YAW` and widened by
+    /// `1/cos(CROSS_YAW)` (each quad projects to the sprite width), the billboard `up`; the second quad is mirrored.
+    /// With `Flavor::Lit` the same quads also go to the `Shadow` batch (they cast their own silhouettes).
+    #[allow(clippy::too_many_arguments)]
+    fn crossed(
+        &mut self,
+        layer: Layer,
+        flavor: Flavor,
+        page: usize,
+        base: Vec3,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        col: [f32; 4],
+        flip: bool,
+        pull: f32,
+    ) {
+        let [x0, x1, ybot, ytop] = rect;
+        let b = self.basis;
+        let (s, c) = CROSS_YAW.sin_cos();
+        let right = b.right.normalize_or(Vec3::X);
+        let fwd = -b.toward;
+        let casts = flavor == Flavor::Lit;
+        let visible = if casts { Flavor::LitFlat } else { flavor };
+        for (sign, mirror) in [(1.0f32, false), (-1.0f32, true)] {
+            let r = (right * c + fwd * (s * sign)) * (PX / c);
+            let (qx0, qx1) = if mirror { (-x1, -x0) } else { (x0, x1) };
+            let mut q = [
+                base + r * qx0 + b.up * ybot,
+                base + r * qx1 + b.up * ybot,
+                base + r * qx1 + b.up * ytop,
+                base + r * qx0 + b.up * ytop,
+            ];
+            self.pull_corners(&mut q, pull);
+            let fl = flip ^ mirror;
+            if let Some(buf) = self.batches.buf(layer, page, visible) {
+                buf.quad(q, uv, col, fl);
+            }
+            if casts && let Some(buf) = self.batches.buf(layer, page, Flavor::Shadow) {
+                buf.quad(q, uv, [1.0; 4], fl);
+            }
         }
     }
 
@@ -501,6 +651,7 @@ impl Painter<'_> {
         let (rx0, rx1) = o.cols.unwrap_or((0.0, f32::MAX));
         let (ry0, ry1) = o.rows.unwrap_or((0.0, f32::MAX));
         let (r, uv) = f.sub(rx0, ry0, rx1, ry1)?;
+        let ay = ay - foot_gap(f, ay, flavor, &o);
         let page = f.page as usize;
         let b = self.basis;
         let sc = o.scale;
@@ -514,6 +665,28 @@ impl Painter<'_> {
         let lift = b.up * o.lift;
         let base = foot + lift;
         let col = o.color;
+        match o.mode {
+            SpriteMode::Upright => {}
+            SpriteMode::Decal => {
+                // flat on the ground, away from the camera: one sprite px covers one screen px like the art
+                let g = foot + Vec3::Y * DECAL_LIFT;
+                let n = -b.down_ground;
+                let mut c = [
+                    g + b.right * lx0 + n * ybot,
+                    g + b.right * lx1 + n * ybot,
+                    g + b.right * lx1 + n * ytop,
+                    g + b.right * lx0 + n * ytop,
+                ];
+                self.pull_corners(&mut c, o.pull);
+                let buf = self.batches.buf(layer, page, flavor)?;
+                buf.quad(c, uv, col, o.flip);
+                return Some(r);
+            }
+            SpriteMode::Crossed => {
+                self.crossed(layer, flavor, page, base, [lx0, lx1, ybot, ytop], uv, col, o.flip, o.pull);
+                return Some(r);
+            }
+        }
         if o.rot != 0.0 {
             let (sn, cs) = o.rot.sin_cos();
             let rot = |x: f32, y: f32| -> Vec3 {
@@ -632,7 +805,8 @@ impl Painter<'_> {
     }
 
     /// Screen-aligned overlay rect in billboard px around `foot`: local px `[x0, x1] × [ybot, ytop]` (y up) of the
-    /// frame region `uvsrc` (frame px rect inside `f`), pulled towards the camera.
+    /// frame region `uvsrc` (frame px rect inside `f`), pulled towards the camera. Floating overlay (bars, brackets,
+    /// ribbons): `Flavor::OverlayTop`, i.e. the overlay camera once it exists (no DoF / grade / tonemap).
     #[allow(clippy::too_many_arguments)]
     pub fn overlay_rect(
         &mut self,
@@ -662,7 +836,7 @@ impl Painter<'_> {
         self.pull_corners(&mut c, pull);
         if let Some(buf) = self
             .batches
-            .buf(Layer::Dynamic, f.page as usize, Flavor::Overlay)
+            .buf(Layer::Dynamic, f.page as usize, Flavor::OverlayTop)
         {
             buf.quad(c, uv, color, false);
         }
@@ -703,6 +877,8 @@ impl Plugin for SpritesPlugin {
                     .chain(),
             )
             .add_plugins((
+                SpriteMaterialPlugin,
+                super::fx_ambient::FxAmbientPlugin,
                 super::anim::AnimPlugin,
                 super::sprites_world::SpritesWorldPlugin,
                 super::sprites_overlay::SpritesOverlayPlugin,
@@ -710,7 +886,7 @@ impl Plugin for SpritesPlugin {
             .add_systems(
                 Update,
                 (
-                    (ensure_batches, compute_basis)
+                    (ensure_batches, compute_basis, sync_overlay_layer)
                         .chain()
                         .in_set(SpriteSystems::Prepare),
                     begin_frame
@@ -739,56 +915,81 @@ pub enum DrawStage {
     Late,
 }
 
+/// Every flavour in batch order.
+pub const ALL_FLAVORS: [Flavor; FLAVORS] = [
+    Flavor::Lit,
+    Flavor::LitFlat,
+    Flavor::Translucent,
+    Flavor::Overlay,
+    Flavor::Glow,
+    Flavor::Shadow,
+    Flavor::Emissive,
+    Flavor::OverlayTop,
+];
+
 /// Creates the batch meshes / materials once the atlas is packed.
+#[allow(clippy::too_many_arguments)]
 fn ensure_batches(
     mut commands: Commands,
     atlas: Res<SpriteAtlas>,
+    light: Res<Hd2dLight>,
     mut batches: ResMut<SpriteBatches>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sprite_mats: ResMut<Assets<SpriteMaterial>>,
 ) {
     if !atlas.ready || !batches.batches.is_empty() {
         return;
     }
     let pages = atlas.pages.len();
     batches.pages = pages;
-    batches.lit = true;
-    let mut mats: Vec<Handle<StandardMaterial>> = Vec::with_capacity(pages * FLAVORS);
+    batches.lit = light.lit;
+    batches.overlay_layer = false;
+    let mut mats: Vec<BatchMat> = Vec::with_capacity(pages * FLAVORS);
     for page in &atlas.pages {
-        for fl in 0..FLAVORS {
-            if fl == Flavor::Shadow as usize {
+        for fl in ALL_FLAVORS {
+            let alpha_mode = match fl {
+                Flavor::Lit | Flavor::LitFlat | Flavor::Emissive => AlphaMode::Mask(0.5),
+                Flavor::Translucent | Flavor::Overlay | Flavor::OverlayTop => AlphaMode::Blend,
+                Flavor::Glow => AlphaMode::Add,
                 // shadow proxies share the `Lit` material (same pipeline, only the shadow pass sees them)
-                let lit = mats[mats.len() - fl].clone();
-                mats.push(lit);
-                continue;
-            }
-            let (alpha_mode, unlit) = match fl {
-                0 | 1 => (AlphaMode::Mask(0.5), false),
-                2 => (AlphaMode::Blend, false),
-                3 => (AlphaMode::Blend, true),
-                _ => (AlphaMode::Add, true),
+                Flavor::Shadow => {
+                    let lit = mats[mats.len() - Flavor::Shadow as usize].clone();
+                    mats.push(lit);
+                    continue;
+                }
             };
             // every batch mesh sits at the origin, so the transparent phase cannot sort them by distance: the bias
             // fixes the order translucent sprites → glow halos → overlays (bars, rings, footprints stay on top)
             let depth_bias = match fl {
-                3 => 200.0,
-                4 => 100.0,
+                Flavor::Overlay | Flavor::OverlayTop => 200.0,
+                Flavor::Glow => 100.0,
                 _ => 0.0,
             };
-            mats.push(materials.add(StandardMaterial {
+            let overlay = matches!(fl, Flavor::Overlay | Flavor::OverlayTop);
+            let base = StandardMaterial {
                 base_color: Color::WHITE,
                 base_color_texture: Some(page.clone()),
                 alpha_mode,
-                unlit,
+                unlit: !uses_sprite_material(fl) || !light.lit,
                 cull_mode: None,
                 double_sided: false,
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
                 reflectance: 0.0,
-                fog_enabled: fl != 3 && fl != 4,
+                fog_enabled: !overlay && fl != Flavor::Glow,
                 depth_bias,
                 ..default()
-            }));
+            };
+            mats.push(if uses_sprite_material(fl) {
+                BatchMat::Sprite(sprite_mats.add(ExtendedMaterial {
+                    base,
+                    // ground decals / flat vegetation (`LitFlat`) are lit like the ground: no emissive floor
+                    extension: SpriteExt::with_floor(&light, if fl == Flavor::LitFlat { 0.0 } else { 1.0 }),
+                }))
+            } else {
+                BatchMat::Std(materials.add(base))
+            });
         }
     }
     for layer in 0..LAYERS {
@@ -797,12 +998,15 @@ fn ensure_batches(
                 let mesh = meshes.add(empty_mesh());
                 let mut e = commands.spawn((
                     Mesh3d(mesh.clone()),
-                    MeshMaterial3d(mats[page * FLAVORS + fl].clone()),
                     Transform::IDENTITY,
                     Visibility::Hidden,
                     NoFrustumCulling,
                     Name::new(format!("sprites l{layer} p{page} f{fl}")),
                 ));
+                match &mats[page * FLAVORS + fl] {
+                    BatchMat::Sprite(h) => e.insert(MeshMaterial3d(h.clone())),
+                    BatchMat::Std(h) => e.insert(MeshMaterial3d(h.clone())),
+                };
                 if fl == Flavor::Shadow as usize {
                     e.insert((
                         RenderLayers::layer(crate::render::fx::SHADOW_ONLY_LAYER),
@@ -836,9 +1040,43 @@ fn empty_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(vec![0, 1, 2]))
 }
 
+/// `OverlayTop` batches render on `OVERLAY_LAYER` (the overlay camera, HD-2D D-G) once an `OverlayCamera` exists;
+/// until then they stay on the default layer like `Overlay`. Also mirrors `Hd2dLight::lit` (static layer key).
+fn sync_overlay_layer(
+    mut commands: Commands,
+    light: Res<Hd2dLight>,
+    cams: Query<(), With<OverlayCamera>>,
+    mut batches: ResMut<SpriteBatches>,
+) {
+    if batches.lit != light.lit {
+        batches.lit = light.lit;
+    }
+    let want = !cams.is_empty();
+    if batches.batches.is_empty() || batches.overlay_layer == want {
+        return;
+    }
+    batches.overlay_layer = want;
+    let top = Flavor::OverlayTop as usize;
+    for (i, b) in batches.batches.iter().enumerate() {
+        if i % FLAVORS != top {
+            continue;
+        }
+        let Ok(mut ec) = commands.get_entity(b.entity) else {
+            continue;
+        };
+        if want {
+            ec.insert(RenderLayers::layer(OVERLAY_LAYER));
+        } else {
+            ec.remove::<RenderLayers>();
+        }
+    }
+}
+
 /// Billboard basis, projection and culling rect from the camera.
 fn compute_basis(
     cams: Query<(&Camera, &GlobalTransform), With<RtsCamera>>,
+    sun: Query<&Transform, With<Sun>>,
+    light: Res<Hd2dLight>,
     rig: Res<CameraRig>,
     mut basis: ResMut<Basis>,
 ) {
@@ -863,6 +1101,14 @@ fn compute_basis(
     basis.up = up_dir * (PX * stretch);
     basis.down_ground = -fh * (PX * ground_stretch);
     basis.toward = -fh;
+    // the real light direction (the sun / moon entity) so proxies always match the shadow being cast
+    let to_sun = sun
+        .iter()
+        .next()
+        .map(|t| -*t.forward())
+        .filter(|d| d.is_finite())
+        .unwrap_or(light.sun_dir);
+    basis.shadow_right = shadow_axis(to_sun, right) * PX;
     basis.eye = tf.translation();
     let view = tf.to_matrix().inverse();
     basis.clip_from_world = cam.clip_from_view() * view;
@@ -957,4 +1203,59 @@ pub fn drawable<'a>(mirror: &'a Mirror, atlas: &SpriteAtlas, basis: &Basis) -> O
         return None;
     }
     mirror.map()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_axis_faces_the_sun() {
+        let right = Vec3::X;
+        // sun in the north (shadows toward the camera): proxies span east-west like the billboards
+        let a = shadow_axis(Vec3::new(0.0, 0.7, -0.7), right);
+        assert!((a - Vec3::X).length() < 1e-5);
+        // sun low in the east (dawn): the proxy plane turns to face it, still oriented like `right`
+        let to_sun = Vec3::new(0.9, 0.14, -0.25).normalize();
+        let a = shadow_axis(to_sun, right);
+        assert!(a.dot(Vec3::new(to_sun.x, 0.0, to_sun.z)).abs() < 1e-5, "perpendicular to the azimuth");
+        assert!(a.y.abs() < 1e-6 && (a.length() - 1.0).abs() < 1e-5);
+        assert!(a.dot(right) > 0.0);
+        // west side (golden hour) too
+        let a = shadow_axis(Vec3::new(-0.8, 0.2, -0.4), right);
+        assert!(a.dot(right) > 0.0);
+        // straight overhead: fall back to the camera right
+        assert_eq!(shadow_axis(Vec3::Y, right), Vec3::X);
+    }
+
+    #[test]
+    fn grounded_billboards_close_the_stripped_shadow_gap() {
+        let f = AtlasFrame {
+            w: 40,
+            h: 60,
+            oy: 68,
+            sheet_bottom: 128,
+            ..default()
+        };
+        let o = SpriteOpts::default();
+        // pawn: feet at row 128, anchor 134 -> lowered by 6 px, shadow proxy included
+        assert_eq!(foot_gap(&f, 134.0, Flavor::Lit, &o), 6.0);
+        assert_eq!(foot_gap(&f, 134.0, Flavor::Translucent, &o), 6.0);
+        // FX / overlays / lifted or rotated sprites keep their anchor
+        assert_eq!(foot_gap(&f, 134.0, Flavor::Emissive, &o), 0.0);
+        assert_eq!(foot_gap(&f, 134.0, Flavor::Lit, &SpriteOpts { lift: 4.0, ..o }), 0.0);
+        assert_eq!(foot_gap(&f, 134.0, Flavor::Lit, &SpriteOpts { fold: false, ..o }), 0.0);
+        assert_eq!(foot_gap(&f, 134.0, Flavor::LitFlat, &SpriteOpts { mode: SpriteMode::Decal, ..o }), 0.0);
+        // art reaching below the anchor, or a deliberate large gap: unchanged
+        assert_eq!(foot_gap(&f, 120.0, Flavor::Lit, &o), 0.0);
+        assert_eq!(foot_gap(&f, 150.0, Flavor::Lit, &o), 0.0);
+    }
+
+    #[test]
+    fn crossed_quads_project_to_sprite_width() {
+        // the widened, yawed axis keeps its component along `right` equal to one sprite px
+        let (s, c) = CROSS_YAW.sin_cos();
+        let r = (Vec3::X * c + Vec3::NEG_Z * s) * (PX / c);
+        assert!((r.dot(Vec3::X) - PX).abs() < 1e-6);
+    }
 }
